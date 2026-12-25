@@ -3,6 +3,9 @@ from unittest import skipUnless
 from concurrent.futures import ThreadPoolExecutor
 from django.db import close_old_connections, connections, connection
 from django.test import TestCase, TransactionTestCase, Client
+from django.test import override_settings
+from django.core import mail
+from django.core.management import call_command
 from .models import Workspace
 
 def pw(value):
@@ -51,6 +54,16 @@ class AtlasApiTests(TestCase):
         self.client.post('/logout',data='{}',content_type='application/json')
         self.client.post('/login',data=json.dumps({'email':self.student['email'],'password':'StudentTest!23'}),content_type='application/json')
         self.assertEqual(self.client.get('/certificate/'+cert['id']).status_code,200)
+
+    @override_settings(EMAIL_HOST='smtp.example.test',EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',DEFAULT_FROM_EMAIL='atlas@example.test')
+    def test_smtp_queue_worker_sends_and_removes_success(self):
+        data=Workspace.objects.get(pk='default').payload
+        data['mailQueue']=[{'id':'mail-1','to':'student@example.test','subject':'Atlas update','text':'Course assigned','attempts':0,'next':0}]
+        Workspace.objects.filter(pk='default').update(payload=data)
+        call_command('process_atlas_mail')
+        self.assertEqual(len(mail.outbox),1)
+        self.assertEqual(mail.outbox[0].to,['student@example.test'])
+        self.assertEqual(Workspace.objects.get(pk='default').payload['mailQueue'],[])
 
 @skipUnless(connection.vendor=='postgresql','PostgreSQL concurrency check runs in CI and on the production database.')
 class ConcurrentApiTests(TransactionTestCase):
