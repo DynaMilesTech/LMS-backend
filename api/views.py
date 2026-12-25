@@ -300,3 +300,13 @@ def report_view(request,fmt):
         doc.drawString(35,y,' | '.join(str(x) for x in row)[:130]); y-=20
         if y<40: doc.showPage(); y=800
     doc.save(); response=HttpResponse(buff.getvalue(),content_type='application/pdf'); response['Content-Disposition']='attachment; filename="atlas-report.pdf"'; return response
+
+@require_GET
+def scheduled_view(request,ident):
+    from django.http import HttpResponse
+    try: data=Workspace.objects.get(pk='default').payload
+    except Workspace.DoesNotExist: return err('Workspace is not initialized',503)
+    u=get_user(data,request); job=next((x for x in data.get('jobs',[]) if x.get('id')==ident),None)
+    if not u: return err('Please sign in again',401)
+    if not can(u,'Reports') or not job or job.get('u')!=u['id'] or not job.get('snapshot'): return err('Report not found',404)
+    response=HttpResponse(job['snapshot'],content_type='text/csv'); response['Content-Disposition']='attachment; filename="scheduled.csv"'; return response

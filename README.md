@@ -19,4 +19,6 @@ Set `DATABASE_URL` to a PostgreSQL URL for deployment. Also set `DJANGO_SECRET_K
 
 Existing installations can be copied with `python manage.py import_legacy ..\data\atlas.db` after migrations and database configuration. Back up both the old data directory and target database first.
 
+Run `python manage.py run_atlas_jobs` once per minute from the host scheduler to evaluate learning automations and create scheduled report snapshots.
+
 The UI is served separately from `../frontend/public`; set `window.ATLAS_API_BASE` in `frontend/public/config.js` to this service's public API origin.

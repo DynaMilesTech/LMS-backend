@@ -14,4 +14,5 @@ urlpatterns = [
     path('certificate/<str:ident>', views.certificate_view),
     path('verify/<str:ident>', views.verify_view),
     path('report/<str:fmt>', views.report_view),
+    path('scheduled/<str:ident>', views.scheduled_view),
 ]
