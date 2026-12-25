@@ -1,5 +1,7 @@
 import hashlib, json, secrets
-from django.test import TestCase, Client
+from concurrent.futures import ThreadPoolExecutor
+from django.db import close_old_connections, connection
+from django.test import TestCase, TransactionTestCase, Client, skipUnless
 from .models import Workspace
 
 def pw(value):
@@ -48,3 +50,21 @@ class AtlasApiTests(TestCase):
         self.client.post('/logout',data='{}',content_type='application/json')
         self.client.post('/login',data=json.dumps({'email':self.student['email'],'password':'StudentTest!23'}),content_type='application/json')
         self.assertEqual(self.client.get('/certificate/'+cert['id']).status_code,200)
+
+@skipUnless(connection.vendor=='postgresql','PostgreSQL concurrency check runs in CI and on the production database.')
+class ConcurrentApiTests(TransactionTestCase):
+    reset_sequences=True
+    def setUp(self):
+        salt=secrets.token_hex(16); password='AtlasOwnerTesting!23'; digest=hashlib.scrypt(password.encode(),salt=salt.encode(),n=16384,r=8,p=1,dklen=32).hex()
+        self.password=password
+        Workspace.objects.create(key='default',payload={'users':[{'id':'owner-load','name':'Owner','email':'owner-load@example.test','password':salt+':'+digest,'role':'owner','active':True,'permissions':[]}],'courses':[],'history':[],'bank':[],'enrollments':[],'paths':[],'tickets':[],'alerts':[],'rules':[],'certs':[],'jobs':[],'events':[],'audit':[],'settings':{'brand':'Atlas'}})
+    def test_one_hundred_concurrent_sessions_can_read_and_write(self):
+        def request_once(_):
+            close_old_connections(); client=Client()
+            try:
+                login=client.post('/login',data=json.dumps({'email':'owner-load@example.test','password':self.password}),content_type='application/json')
+                if login.status_code!=200: return login.status_code
+                return client.post('/action',data=json.dumps({'action':'read'}),content_type='application/json').status_code
+            finally: close_old_connections()
+        with ThreadPoolExecutor(max_workers=100) as pool: statuses=list(pool.map(request_once,range(100)))
+        self.assertEqual(statuses,[200]*100)
