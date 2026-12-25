@@ -1,7 +1,7 @@
 import hashlib, json, secrets
 from unittest import skipUnless
 from concurrent.futures import ThreadPoolExecutor
-from django.db import close_old_connections, connection
+from django.db import close_old_connections, connections, connection
 from django.test import TestCase, TransactionTestCase, Client
 from .models import Workspace
 
@@ -66,6 +66,6 @@ class ConcurrentApiTests(TransactionTestCase):
                 login=client.post('/login',data=json.dumps({'email':'owner-load@example.test','password':self.password}),content_type='application/json')
                 if login.status_code!=200: return login.status_code
                 return client.post('/action',data=json.dumps({'action':'read'}),content_type='application/json').status_code
-            finally: close_old_connections()
+            finally: connections.close_all()
         with ThreadPoolExecutor(max_workers=100) as pool: statuses=list(pool.map(request_once,range(100)))
         self.assertEqual(statuses,[200]*100)
