@@ -15,6 +15,12 @@ def notify(data,user,text,attachment=None):
     data.setdefault('alerts',[]).append({'id':str(uuid.uuid4()),'u':user['id'],'text':text,'read':False,'at':int(time.time()*1000)})
     if os.environ.get('SMTP_HOST'):
         data.setdefault('mailQueue',[]).append({'id':str(uuid.uuid4()),'to':user['email'],'subject':data.get('settings',{}).get('brand','Atlas')+' learning update','text':text,'attachment':attachment or '', 'attempts':0,'next':int(time.time()*1000)})
+def revoke_sessions(user_id,keep_key=None):
+    from django.contrib.sessions.models import Session
+    from django.contrib.sessions.backends.db import SessionStore
+    from django.utils import timezone
+    for row in Session.objects.filter(expire_date__gt=timezone.now()):
+        if row.session_key!=keep_key and SessionStore(session_key=row.session_key).load().get('atlas_user')==user_id: row.delete()
 def get_user(data, request):
     ident=request.session.get('atlas_user')
     return next((x for x in data.get('users',[]) if x.get('id')==ident and x.get('active')),None)
@@ -105,6 +111,7 @@ def action_view(request):
                         if password:
                             if len(password)<10: raise ValueError('Use 10–200 characters')
                             salt=secrets.token_hex(16); old['password']=salt+':'+hashlib.scrypt(password.encode(),salt=salt.encode(),n=16384,r=8,p=1,dklen=32).hex()
+                            revoke_sessions(old['id'],request.session.session_key)
                         if a=='admin': old['permissions']=[p for p in row.get('permissions',[]) if p in ('Students','Courses','Reports','Support','Communications')]
                         continue
                     if len(password)<10: raise ValueError('Use 10–200 characters')
@@ -115,6 +122,7 @@ def action_view(request):
                 x=next(x for x in d['users'] if x['id']==ident)
                 if x.get('role')=='owner' or (x.get('role')=='student' and not can(u,'Students')) or (x.get('role')!='student' and u.get('role')!='owner'): raise ValueError('Access denied')
                 x['active']=not x.get('active',True)
+                if not x['active']: revoke_sessions(x['id'])
             elif a=='publish':
                 if not can(u,'Courses'): raise ValueError('Access denied')
                 x=next(x for x in d['courses'] if x['id']==ident); x['published']=not x.get('published',False)
@@ -214,6 +222,7 @@ def action_view(request):
                 new=str(b.get('password',''))
                 if len(new)<10: raise ValueError('Use 10–200 characters')
                 salt=secrets.token_hex(16); x['password']=salt+':'+hashlib.scrypt(new.encode(),salt=salt.encode(),n=16384,r=8,p=1,dklen=32).hex()
+                revoke_sessions(u['id'],request.session.session_key)
             elif a in ('mfa_start','mfa_enable','mfa_disable'):
                 if u.get('role')=='student': raise ValueError('MFA is available for administrators only')
                 import pyotp
@@ -223,9 +232,11 @@ def action_view(request):
                     secret=u.get('mfaPending')
                     if not secret or not pyotp.TOTP(secret).verify(str(b.get('code','')),valid_window=1): raise ValueError('Invalid authenticator code')
                     u['mfaSecret']=secret; u.pop('mfaPending',None); d.pop('mfaSetupUri',None)
+                    revoke_sessions(u['id'],request.session.session_key)
                 else:
                     if not u.get('mfaSecret') or not pyotp.TOTP(u['mfaSecret']).verify(str(b.get('code','')),valid_window=1): raise ValueError('Invalid authenticator code')
                     u.pop('mfaSecret',None); u.pop('mfaPending',None)
+                    revoke_sessions(u['id'],request.session.session_key)
             elif a=='event':
                 if not can(u,'Communications'): raise ValueError('Access denied')
                 d['events'].append({'id':str(uuid.uuid4()),'title':b['title'],'date':b['date']})
@@ -265,7 +276,10 @@ def action_view(request):
                 d[collection]=[x for x in d.get(collection,[]) if x.get('id')!=ident]
             elif a=='rule':
                 if not can(u,'Communications'): raise ValueError('Access denied')
-                d['rules'].append({**b,'id':str(uuid.uuid4()),'sent':[]})
+                if b.get('trigger') not in ('Inactive','Deadline','Completed','Recertification','Enrolled','Failed') or b.get('actionType') not in ('Assign','Restart','Notify','Alert admin'): raise ValueError('Invalid automation')
+                if b.get('actionType')=='Assign' and not next((x for x in d['courses'] if x.get('id')==b.get('target') and x.get('published')),None): raise ValueError('Select a published course to assign')
+                if b.get('actionType')=='Restart' and b.get('trigger')!='Recertification': raise ValueError('Restart requires recertification')
+                d['rules'].append({'id':str(uuid.uuid4()),'trigger':b['trigger'],'days':int(b.get('days',1)),'target':b.get('target'),'text':b.get('text',''),'c':b.get('c'),'action':b['actionType'],'sent':[]})
             elif a=='job':
                 if not can(u,'Reports'): raise ValueError('Access denied')
                 d['jobs'].append({**b,'id':str(uuid.uuid4()),'u':u['id'],'next':int(time.time()*1000)+86400000*int(b.get('days',1))})
