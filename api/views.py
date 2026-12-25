@@ -283,6 +283,7 @@ def action_view(request):
                 d['events'].append({'id':str(uuid.uuid4()),'title':b['title'],'date':b['date']})
             elif a=='announce':
                 if not can(u,'Communications'): raise ValueError('Access denied')
+                if not str(b.get('text','')).strip() or len(b['text'])>10000: raise ValueError('Check announcement text')
                 for x in d['users']:
                     if x.get('role')=='student' and (not b.get('group') or x.get('group')==b['group']): d['alerts'].append({'id':str(uuid.uuid4()),'u':x['id'],'text':b['text'],'read':False,'at':int(time.time()*1000)})
             elif a=='read':
@@ -306,6 +307,7 @@ def action_view(request):
                 t=next(x for x in d['tickets'] if x['id']==ident)
                 if t['u']!=u['id'] and not can(u,'Support'): raise ValueError('Access denied')
                 if len(b.get('text',''))>10000: raise ValueError('Check reply text')
+                if can(u,'Support') and b.get('status',t['status']) not in ('Open','In progress','Awaiting student','Resolved','Closed'): raise ValueError('Invalid ticket status')
                 if b.get('text'): t['messages'].append({'name':u['name'],'text':b['text']})
                 if can(u,'Support'): t['status']=b.get('status',t['status'])
                 recipient=next((x for x in d['users'] if x['id']==(t['u'] if can(u,'Support') else d['users'][0]['id'])),None)
@@ -323,11 +325,13 @@ def action_view(request):
             elif a=='rule':
                 if not can(u,'Communications'): raise ValueError('Access denied')
                 if b.get('trigger') not in ('Inactive','Deadline','Completed','Recertification','Enrolled','Failed') or b.get('actionType') not in ('Assign','Restart','Notify','Alert admin'): raise ValueError('Invalid automation')
+                if not isinstance(b.get('days'),int) or not 1<=b['days']<=36500: raise ValueError('Check rule interval')
                 if b.get('actionType')=='Assign' and not next((x for x in d['courses'] if x.get('id')==b.get('target') and x.get('published')),None): raise ValueError('Select a published course to assign')
                 if b.get('actionType')=='Restart' and b.get('trigger')!='Recertification': raise ValueError('Restart requires recertification')
                 d['rules'].append({'id':str(uuid.uuid4()),'trigger':b['trigger'],'days':int(b.get('days',1)),'target':b.get('target'),'text':b.get('text',''),'c':b.get('c'),'action':b['actionType'],'sent':[]})
             elif a=='job':
                 if not can(u,'Reports'): raise ValueError('Access denied')
+                if int(b.get('days',0)) not in (1,7,30): raise ValueError('Choose a 1, 7, or 30 day interval')
                 d['jobs'].append({**b,'id':str(uuid.uuid4()),'u':u['id'],'next':int(time.time()*1000)+86400000*int(b.get('days',1))})
             else: raise ValueError('Action not migrated yet: '+str(a))
             if a!='tick': d.setdefault('audit',[]).append({'name':u['name'],'at':int(time.time()*1000),'action':a,'detail':str(b.get('title') or b.get('subject') or b.get('email') or ident or b.get('collection') or b.get('text') or '')[:100]})
