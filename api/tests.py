@@ -15,7 +15,7 @@ class AtlasApiTests(TestCase):
         self.student={'id':'student-1','name':'Student','email':'student@example.test','password':pw('StudentTest!23'),'role':'student','active':True,'permissions':[]}
         self.course={'id':'course-1','title':'Pilot','version':1,'published':True,'lessons':[{'id':'lesson-1','title':'Welcome','type':'Reading','text':'Text'}],'modules':[]}
         Workspace.objects.create(key='default',payload={'users':[self.owner,self.student],'courses':[self.course],'enrollments':[],'history':[],'bank':[],'paths':[],'tickets':[],'alerts':[],'rules':[],'certs':[],'jobs':[],'events':[],'audit':[],'settings':{'brand':'Atlas'}})
-        self.client=Client()
+        self.client=Client(HTTP_X_ATLAS='1')
     def test_login_and_role_filtered_state(self):
         r=self.client.post('/login',data=json.dumps({'email':self.student['email'],'password':'StudentTest!23'}),content_type='application/json')
         self.assertEqual(r.status_code,200)
@@ -61,7 +61,7 @@ class ConcurrentApiTests(TransactionTestCase):
         Workspace.objects.create(key='default',payload={'users':[{'id':'owner-load','name':'Owner','email':'owner-load@example.test','password':salt+':'+digest,'role':'owner','active':True,'permissions':[]}],'courses':[],'history':[],'bank':[],'enrollments':[],'paths':[],'tickets':[],'alerts':[],'rules':[],'certs':[],'jobs':[],'events':[],'audit':[],'settings':{'brand':'Atlas'}})
     def test_one_hundred_concurrent_sessions_can_read_and_write(self):
         def request_once(_):
-            close_old_connections(); client=Client()
+            close_old_connections(); client=Client(HTTP_X_ATLAS='1')
             try:
                 login=client.post('/login',data=json.dumps({'email':'owner-load@example.test','password':self.password}),content_type='application/json')
                 if login.status_code!=200: return login.status_code

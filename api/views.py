@@ -55,6 +55,7 @@ def health(request): return JsonResponse({'ok':True,'service':'atlas-django-api'
 @csrf_exempt
 @require_POST
 def login_view(request):
+    if request.headers.get('X-Atlas')!='1': return err('Forbidden',403)
     try: b=json.loads(request.body); w=Workspace.objects.get(pk='default')
     except Exception: return err('Workspace is not initialized',503)
     u=next((x for x in w.payload.get('users',[]) if x.get('email')==str(b.get('email','')).strip().lower() and x.get('active')),None)
@@ -68,7 +69,9 @@ def login_view(request):
     request.session.cycle_key(); request.session['atlas_user']=u['id']; request.session.set_expiry(43200); return JsonResponse(safe_view(w.payload,u))
 @csrf_exempt
 @require_POST
-def logout_view(request): request.session.flush(); return JsonResponse({})
+def logout_view(request):
+    if request.headers.get('X-Atlas')!='1': return err('Forbidden',403)
+    request.session.flush(); return JsonResponse({})
 @require_GET
 def state_view_api(request):
     try: data=Workspace.objects.get(pk='default').payload
@@ -77,6 +80,7 @@ def state_view_api(request):
 @csrf_exempt
 @require_POST
 def action_view(request):
+    if request.headers.get('X-Atlas')!='1': return err('Forbidden',403)
     try: b=json.loads(request.body)
     except Exception: return err('Invalid JSON')
     with transaction.atomic():
@@ -272,6 +276,7 @@ def action_view(request):
 @csrf_exempt
 @require_POST
 def upload_view(request):
+    if request.headers.get('X-Atlas')!='1': return err('Forbidden',403)
     try: data=Workspace.objects.get(pk='default').payload
     except Workspace.DoesNotExist: return err('Workspace is not initialized',503)
     u=get_user(data,request)
