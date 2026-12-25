@@ -1,6 +1,7 @@
 import copy, hashlib, hmac, json, os, secrets, uuid, time
 import csv, io
 import base64
+from datetime import date
 from django.db import transaction
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -88,7 +89,7 @@ def action_view(request):
             if a in ('student','admin','import'):
                 if a=='admin' and u.get('role')!='owner': raise ValueError('Access denied')
                 if not can(u,'Students'): raise ValueError('Access denied')
-                rows=list(csv.DictReader(io.StringIO(b['csv']))) if a=='import' else [b]
+                rows=list(csv.DictReader(io.StringIO(str(b['csv']).lstrip('\ufeff')))) if a=='import' else [b]
                 if not rows or len(rows)>200: raise ValueError('Use 1–200 rows')
                 for row in rows:
                     email=str(row.get('email','')).strip().lower(); password=str(row.get('password','')); name=str(row.get('name','')).strip()
@@ -137,7 +138,13 @@ def action_view(request):
                 e=next(x for x in d['enrollments'] if x['id']==ident)
                 for key in ('start','due','expiry'):
                     value=b.get(key)
-                    if value and (not isinstance(value,str) or len(value)!=10 or value[4]!='-' or value[7]!='-'): raise ValueError('Invalid date')
+                    if value:
+                        try:
+                            if date.fromisoformat(value).isoformat()!=value: raise ValueError('Invalid date')
+                        except (TypeError,ValueError): raise ValueError('Invalid date')
+                start=b.get('start',e.get('start','')); due=b.get('due',e.get('due','')); expiry=b.get('expiry',e.get('expiry',''))
+                if start and expiry and start>expiry: raise ValueError('End date must follow start date')
+                if due and ((start and due<start) or (expiry and due>expiry)): raise ValueError('Deadline must fall within access dates')
                 e.update({k:b[k] for k in ('active','start','due','expiry') if k in b})
             elif a=='assign':
                 if not can(u,'Students'): raise ValueError('Access denied')
@@ -179,7 +186,7 @@ def action_view(request):
                 if c.get('lessons') and all(x['id'] in e.get('done',[]) for x in c.get('lessons',[])):
                     if not e.get('completed'): e['completed']=int(time.time()*1000)
                     if any(x.get('type')=='Quiz' for x in c.get('lessons',[])) and not any(x.get('e')==e['id'] for x in d['certs']):
-                        d['certs'].append({'id':str(uuid.uuid4()),'u':e['u'],'e':e['id'],'name':next(x for x in d['users'] if x['id']==e['u'])['name'],'title':c.get('title',''),'at':int(time.time()*1000),'status':'eligible','revoked':False})
+                        d['certs'].append({'id':str(uuid.uuid4()),'u':e['u'],'e':e['id'],'name':next(x for x in d['users'] if x['id']==e['u'])['name'],'title':c.get('title',''),'at':int(time.time()*1000),'validityDays':int(c.get('renew',0)),'expires':0,'status':'eligible','revoked':False})
             elif a=='note':
                 e=next(x for x in d['enrollments'] if x['id']==ident and x['u']==u['id']); e.setdefault('notes',{})[b['l']]={'text':b.get('text',''),'bookmark':bool(b.get('bookmark'))}
             elif a=='certificate_request':
@@ -187,7 +194,8 @@ def action_view(request):
             elif a in ('certificate_approve','certificate_reject','revoke'):
                 if not can(u,'Students'): raise ValueError('Access denied')
                 c=next(x for x in d['certs'] if x['id']==ident)
-                if a=='certificate_approve': c.update(status='approved',approvedAt=int(time.time()*1000))
+                if a=='certificate_approve':
+                    approved=int(time.time()*1000); c.update(status='approved',approvedAt=approved,expires=approved+int(c.get('validityDays',0))*86400000 if c.get('validityDays') else 0)
                 elif a=='certificate_reject': c.update(status='rejected',reason=b.get('reason',''))
                 else: c['revoked']=True
                 if a in ('certificate_approve','certificate_reject'):
@@ -290,11 +298,21 @@ def file_view(request,name):
     try: asset=UploadedAsset.objects.get(file__endswith=name)
     except UploadedAsset.DoesNotExist: return err('File not found',404)
     refs=[]
-    for course in data.get('courses',[]):
+    for course in data.get('courses',[])+data.get('history',[]):
         if course.get('cover')==name: refs.append((course,None))
         for lesson in course.get('lessons',[]):
             if lesson.get('file')==name or any(x.get('file')==name for x in lesson.get('resources',[])): refs.append((course,lesson))
-    if not can(u,'Courses') and not any((not lesson and (u.get('role')!='student' or any(e.get('u')==u['id'] and e.get('c')==course['id'] for e in data.get('enrollments',[])))) or (lesson and any(e.get('u')==u['id'] and e.get('c')==course['id'] and (not course.get('sequence') or all(l.get('id') in e.get('done',[]) for l in course.get('lessons',[])[:course['lessons'].index(lesson)])) for e in data.get('enrollments',[]))) for course,lesson in refs): return err('Access denied',403)
+    today=time.strftime('%Y-%m-%d',time.gmtime())
+    def enrolled(course): return any(e.get('u')==u['id'] and e.get('c')==course['id'] and e.get('active',True) and (not e.get('start') or e['start']<=today) and (not e.get('expiry') or e['expiry']>=today) for e in data.get('enrollments',[]))
+    permitted=can(u,'Courses')
+    for course,lesson in refs:
+        if lesson is None:
+            permitted=permitted or u.get('role')!='student' or enrolled(course)
+        elif enrolled(course):
+            enrol=next((e for e in data['enrollments'] if e.get('u')==u['id'] and e.get('c')==course['id'] and e.get('active',True)),{})
+            before=course.get('lessons',[])[:course.get('lessons',[]).index(lesson)]
+            permitted=permitted or not course.get('sequence') or all(x.get('id') in enrol.get('done',[]) for x in before)
+    if not permitted: return err('Access denied',403)
     return FileResponse(asset.file.open('rb'))
 
 @require_GET
