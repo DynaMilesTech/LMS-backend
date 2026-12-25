@@ -284,6 +284,7 @@ def action_view(request):
                 if not can(u,'Reports'): raise ValueError('Access denied')
                 d['jobs'].append({**b,'id':str(uuid.uuid4()),'u':u['id'],'next':int(time.time()*1000)+86400000*int(b.get('days',1))})
             else: raise ValueError('Action not migrated yet: '+str(a))
+            if a!='tick': d.setdefault('audit',[]).append({'name':u['name'],'at':int(time.time()*1000),'action':a,'detail':str(b.get('title') or b.get('subject') or b.get('email') or ident or b.get('collection') or b.get('text') or '')[:100]})
             w.payload=d; w.save(update_fields=['payload','updated_at']); return JsonResponse(safe_view(d,u))
         except (ValueError,KeyError,StopIteration) as ex: return err(str(ex))
 
