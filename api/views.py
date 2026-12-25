@@ -22,11 +22,25 @@ def revoke_sessions(user_id,keep_key=None):
     from django.utils import timezone
     for row in Session.objects.filter(expire_date__gt=timezone.now()):
         if row.session_key!=keep_key and SessionStore(session_key=row.session_key).load().get('atlas_user')==user_id: row.delete()
+def normalize_legacy_lesson_ids(data):
+    for course in data.get('courses',[])+data.get('history',[]):
+        course_id=course.get('id',''); version=course.get('version',1)
+        lessons=course.get('lessons',[])
+        for index,lesson in enumerate(lessons):
+            lesson['id']=str(lesson.get('id') or uuid.uuid5(uuid.NAMESPACE_URL,f'atlas:{course_id}:{version}:lesson:{index}:{lesson.get("title","")}'))
+        linked=set()
+        for module in course.get('modules',[]):
+            for lesson in module.get('lessons',[]):
+                if lesson.get('id'): continue
+                match=next((item for item in lessons if item['id'] not in linked and item.get('title')==lesson.get('title') and (not item.get('module') or item.get('module')==module.get('title'))),None)
+                if not match: match=next((item for item in lessons if item['id'] not in linked and item.get('title')==lesson.get('title')),None)
+                if match: lesson['id']=match['id']; linked.add(match['id'])
+                else: lesson['id']=str(uuid.uuid5(uuid.NAMESPACE_URL,f'atlas:{course_id}:{version}:module:{module.get("id",module.get("title",""))}:lesson:{lesson.get("title","")}'))
 def get_user(data, request):
     ident=request.session.get('atlas_user')
     return next((x for x in data.get('users',[]) if x.get('id')==ident and x.get('active')),None)
 def safe_view(data,u):
-    out=copy.deepcopy(data); out['me']=u['id']; staff=u.get('role')!='student'; manage=can(u,'Students'); reports=can(u,'Reports'); edit=can(u,'Courses')
+    data=copy.deepcopy(data); normalize_legacy_lesson_ids(data); out=copy.deepcopy(data); out['me']=u['id']; staff=u.get('role')!='student'; manage=can(u,'Students'); reports=can(u,'Reports'); edit=can(u,'Courses')
     out['users']=[{k:v for k,v in x.items() if k not in ('password','mfaSecret','mfaPending')} for x in data.get('users',[]) if staff or x['id']==u['id']]
     assigned=[e for e in data.get('enrollments',[]) if staff or e.get('u')==u['id']]
     out['courses']=[c for c in data.get('courses',[]) if staff or any(e.get('c')==c.get('id') for e in assigned)]
@@ -96,7 +110,7 @@ def action_view(request):
     with transaction.atomic():
         try: w=Workspace.objects.select_for_update().get(pk='default')
         except Workspace.DoesNotExist: return err('Workspace is not initialized',503)
-        d=w.payload; u=get_user(d,request)
+        d=w.payload; normalize_legacy_lesson_ids(d); u=get_user(d,request)
         if not u: return err('Please sign in again',401)
         a=b.get('action'); ident=b.get('id')
         try:
@@ -158,16 +172,19 @@ def action_view(request):
                     if lesson.get('youtubeId') and not re.match(r'^(?:[A-Za-z0-9_-]{11}|https?://)',str(lesson['youtubeId'])): raise ValueError('Enter a valid YouTube URL or video ID')
                 old=next((x for x in d['courses'] if x['id']==c['id']),None)
                 if old:
-                    if b.get('mode') not in (None,'Keep','Update','Restart'): raise ValueError('Invalid course update option')
+                    mode=b.get('mode') or 'Update'
+                    if mode not in ('Keep','Update','Restart'): raise ValueError('Invalid course update option')
+                    content_unchanged=old.get('modules',[])==c.get('modules',[]) and old.get('lessons',[])==c.get('lessons',[])
                     prior=copy.deepcopy(old); d['history'].append(prior); updated={**c,'version':old.get('version',1)+1}; d['courses'][d['courses'].index(old)]=updated
                     for e in d['enrollments']:
                         if e.get('c')!=old['id']: continue
-                        if b.get('mode')=='Restart':
+                        if mode=='Restart':
                             d.setdefault('archived',[]).append(copy.deepcopy(e)); e.update(version=updated['version'],created=int(time.time()*1000),done=[],attempts=[],notes={},logs=[],seconds=0,completed=None,updated=None,current=None,position={})
-                        elif b.get('mode')=='Update' and not e.get('completed'):
-                            e['version']=updated['version']; e['done']=[lid for lid in e.get('done',[]) if any(l.get('id')==lid for l in updated['lessons'])]
+                        elif mode=='Update' and (not e.get('completed') or content_unchanged):
+                            e['version']=updated['version']
+                            e['done']=[lid for lid in e.get('done',[]) if any(l.get('id')==lid for l in updated['lessons'])]
                             e['attempts']=[x for x in e.get('attempts',[]) if any(l.get('id')==x.get('l') and l.get('type')=='Quiz' for l in updated['lessons'])]
-                        if b.get('mode') in ('Update','Restart'):
+                        if mode in ('Update','Restart'):
                             student=next((x for x in d['users'] if x['id']==e['u']),None)
                             notify(d,student,'Course updated: '+updated.get('title',''))
                 else: d['courses'].append(c)

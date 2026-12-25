@@ -43,6 +43,72 @@ class AtlasApiTests(TestCase):
         lessons=response.json()['courses'][-1]['lessons']
         self.assertEqual(len(lessons),1)
         self.assertTrue(lessons[0]['id'])
+    def test_legacy_lessons_receive_stable_ids_for_student_routes(self):
+        data=Workspace.objects.get(pk='default').payload
+        data['courses'][0]['lessons'][0].pop('id')
+        data['courses'][0]['modules']=[{'title':'Basics','lessons':[{'title':'Welcome','type':'Reading','text':'Text'}]}]
+        Workspace.objects.filter(pk='default').update(payload=data)
+        self.client.post('/login',data=json.dumps({'email':self.owner['email'],'password':'OwnerTesting!23'}),content_type='application/json')
+        assigned=self.client.post('/action',data=json.dumps({'action':'assign','users':[self.student['id']],'courses':[self.course['id']]}),content_type='application/json').json()
+        lesson_id=assigned['courses'][0]['lessons'][0]['id']
+        self.assertTrue(lesson_id)
+        self.assertEqual(assigned['courses'][0]['modules'][0]['lessons'][0]['id'],lesson_id)
+        enrollment=assigned['enrollments'][0]['id']
+        self.client.post('/logout',data='{}',content_type='application/json')
+        self.client.post('/login',data=json.dumps({'email':self.student['email'],'password':'StudentTest!23'}),content_type='application/json')
+        self.assertEqual(self.client.get('/state').json()['courses'][0]['lessons'][0]['id'],lesson_id)
+        self.assertEqual(self.client.post('/action',data=json.dumps({'action':'complete','id':enrollment,'l':lesson_id}),content_type='application/json').status_code,200)
+    def test_course_updates_refresh_active_student_content_by_default(self):
+        lessons=[{'id':'lesson-a','title':'First','module':'Basics','type':'Reading','text':'Original first lesson'},{'id':'lesson-b','title':'Second','module':'Basics','type':'Reading','text':'Second lesson'}]
+        data=Workspace.objects.get(pk='default').payload
+        data['courses'][0].update(description='Original description',sequence=True,modules=[{'id':'module-1','title':'Basics','description':'','lessons':lessons}],lessons=lessons)
+        Workspace.objects.filter(pk='default').update(payload=data)
+        self.client.post('/login',data=json.dumps({'email':self.owner['email'],'password':'OwnerTesting!23'}),content_type='application/json')
+        assigned=self.client.post('/action',data=json.dumps({'action':'assign','users':[self.student['id']],'courses':[self.course['id']]}),content_type='application/json').json()
+        enrollment=assigned['enrollments'][0]['id']
+        self.client.post('/logout',data='{}',content_type='application/json')
+        self.client.post('/login',data=json.dumps({'email':self.student['email'],'password':'StudentTest!23'}),content_type='application/json')
+        self.assertEqual(self.client.post('/action',data=json.dumps({'action':'complete','id':enrollment,'l':'lesson-a'}),content_type='application/json').status_code,200)
+        self.client.post('/logout',data='{}',content_type='application/json')
+        self.client.post('/login',data=json.dumps({'email':self.owner['email'],'password':'OwnerTesting!23'}),content_type='application/json')
+        updated=[{**lessons[0],'text':'Updated first lesson'},lessons[1]]
+        module={'id':'module-1','title':'Basics','description':'','lessons':updated}
+        edit={'action':'course','id':self.course['id'],'version':1,'title':'Pilot','description':'Updated description','published':True,'pass':70,'limit':3,'renew':0,'sequence':True,'modules':[module],'lessons':updated}
+        response=self.client.post('/action',data=json.dumps(edit),content_type='application/json')
+        self.assertEqual(response.status_code,200,response.content)
+        enrollment_row=next(e for e in response.json()['enrollments'] if e['id']==enrollment)
+        self.assertEqual(enrollment_row['version'],2)
+        self.client.post('/logout',data='{}',content_type='application/json')
+        self.client.post('/login',data=json.dumps({'email':self.student['email'],'password':'StudentTest!23'}),content_type='application/json')
+        state=self.client.get('/state').json()
+        self.assertEqual(state['courses'][0]['description'],'Updated description')
+        self.assertEqual(state['courses'][0]['lessons'][0]['text'],'Updated first lesson')
+        self.assertEqual(state['enrollments'][0]['done'],['lesson-a'])
+        self.assertFalse(state['enrollments'][0]['completed'])
+    def test_completed_enrollment_gets_metadata_only_course_edits(self):
+        lesson={'id':'lesson-a','title':'First','module':'Basics','type':'Reading','text':'Lesson content'}
+        data=Workspace.objects.get(pk='default').payload
+        data['courses'][0].update(description='Original description',modules=[{'id':'module-1','title':'Basics','description':'','lessons':[lesson]}],lessons=[lesson])
+        Workspace.objects.filter(pk='default').update(payload=data)
+        self.client.post('/login',data=json.dumps({'email':self.owner['email'],'password':'OwnerTesting!23'}),content_type='application/json')
+        assigned=self.client.post('/action',data=json.dumps({'action':'assign','users':[self.student['id']],'courses':[self.course['id']]}),content_type='application/json').json()
+        enrollment=assigned['enrollments'][0]['id']
+        self.client.post('/logout',data='{}',content_type='application/json')
+        self.client.post('/login',data=json.dumps({'email':self.student['email'],'password':'StudentTest!23'}),content_type='application/json')
+        self.assertEqual(self.client.post('/action',data=json.dumps({'action':'complete','id':enrollment,'l':'lesson-a'}),content_type='application/json').status_code,200)
+        self.client.post('/logout',data='{}',content_type='application/json')
+        self.client.post('/login',data=json.dumps({'email':self.owner['email'],'password':'OwnerTesting!23'}),content_type='application/json')
+        edit={'action':'course','id':self.course['id'],'version':1,'title':'Pilot','description':'New course overview','published':True,'pass':70,'limit':3,'renew':0,'sequence':True,'modules':[{'id':'module-1','title':'Basics','description':'','lessons':[lesson]}],'lessons':[lesson]}
+        updated=self.client.post('/action',data=json.dumps(edit),content_type='application/json')
+        self.assertEqual(updated.status_code,200,updated.content)
+        row=next(e for e in updated.json()['enrollments'] if e['id']==enrollment)
+        self.assertEqual(row['version'],2)
+        self.assertTrue(row['completed'])
+        self.client.post('/logout',data='{}',content_type='application/json')
+        self.client.post('/login',data=json.dumps({'email':self.student['email'],'password':'StudentTest!23'}),content_type='application/json')
+        state=self.client.get('/state').json()
+        self.assertEqual(state['courses'][0]['description'],'New course overview')
+        self.assertTrue(state['enrollments'][0]['completed'])
     def test_student_cannot_toggle_users_and_owner_can_enroll(self):
         self.client.post('/login',data=json.dumps({'email':self.student['email'],'password':'StudentTest!23'}),content_type='application/json')
         denied=self.client.post('/action',data=json.dumps({'action':'toggle','id':self.student['id']}),content_type='application/json',HTTP_X_ATLAS='1')
