@@ -66,6 +66,8 @@ class AtlasApiTests(TestCase):
         self.client.post('/login',data=json.dumps({'email':self.student['email'],'password':'StudentTest!23'}),content_type='application/json')
         done=self.client.post('/action',data=json.dumps({'action':'complete','id':enrollment,'l':'quiz-1','answers':[0]}),content_type='application/json')
         self.assertEqual(done.status_code,200)
+        payload=Workspace.objects.get(pk='default').payload
+        self.assertTrue(any(a.get('u')==self.owner['id'] and 'Student has completed Pilot.' in a.get('text','') for a in payload['alerts']))
         cert=done.json()['certs'][0]
         self.client.post('/action',data=json.dumps({'action':'certificate_request','id':cert['id']}),content_type='application/json')
         self.client.post('/logout',data='{}',content_type='application/json')
@@ -74,6 +76,26 @@ class AtlasApiTests(TestCase):
         self.client.post('/logout',data='{}',content_type='application/json')
         self.client.post('/login',data=json.dumps({'email':self.student['email'],'password':'StudentTest!23'}),content_type='application/json')
         self.assertEqual(self.client.get('/certificate/'+cert['id']).status_code,200)
+
+    def test_non_quiz_course_completion_notifies_admin_once(self):
+        payload=Workspace.objects.get(pk='default').payload
+        lessons=[{'id':'read-1','title':'First','type':'Reading','text':'First lesson'},{'id':'read-2','title':'Last','type':'Reading','text':'Last lesson'}]
+        payload['courses'][0].update(lessons=lessons,modules=[{'id':'module-1','title':'Basics','description':'','lessons':lessons}],sequence=True)
+        Workspace.objects.filter(pk='default').update(payload=payload)
+        self.client.post('/login',data=json.dumps({'email':self.owner['email'],'password':'OwnerTesting!23'}),content_type='application/json')
+        assigned=self.client.post('/action',data=json.dumps({'action':'assign','users':[self.student['id']],'courses':[self.course['id']]}),content_type='application/json').json()
+        enrollment=assigned['enrollments'][0]['id']
+        self.client.post('/logout',data='{}',content_type='application/json')
+        self.client.post('/login',data=json.dumps({'email':self.student['email'],'password':'StudentTest!23'}),content_type='application/json')
+        first=self.client.post('/action',data=json.dumps({'action':'complete','id':enrollment,'l':'read-1'}),content_type='application/json')
+        self.assertEqual(first.status_code,200)
+        self.assertFalse(any('Student has completed Pilot.' in a.get('text','') for a in Workspace.objects.get(pk='default').payload['alerts']))
+        final=self.client.post('/action',data=json.dumps({'action':'complete','id':enrollment,'l':'read-2'}),content_type='application/json')
+        self.assertEqual(final.status_code,200)
+        repeat=self.client.post('/action',data=json.dumps({'action':'complete','id':enrollment,'l':'read-2'}),content_type='application/json')
+        self.assertEqual(repeat.status_code,200)
+        alerts=[a for a in Workspace.objects.get(pk='default').payload['alerts'] if a.get('u')==self.owner['id'] and 'Student has completed Pilot.' in a.get('text','')]
+        self.assertEqual(len(alerts),1)
 
     def test_sequence_locks_later_lessons_until_previous_completion(self):
         payload=Workspace.objects.get(pk='default').payload

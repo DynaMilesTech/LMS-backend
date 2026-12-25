@@ -230,7 +230,12 @@ def action_view(request):
                 if a=='complete': e['updated']=int(time.time()*1000)
                 else: e['updated']=int(time.time()*1000)
                 if c.get('lessons') and all(x['id'] in e.get('done',[]) for x in c.get('lessons',[])):
-                    if not e.get('completed'): e['completed']=int(time.time()*1000)
+                    if not e.get('completed'):
+                        e['completed']=int(time.time()*1000)
+                        student=next((x for x in d['users'] if x['id']==e['u']),None)
+                        message=(student or {}).get('name','A student')+' has completed '+c.get('title','a course')+'.'
+                        for admin in d['users']:
+                            if admin.get('role') in ('owner','admin'): notify(d,admin,message)
                     if any(x.get('type')=='Quiz' for x in c.get('lessons',[])) and not any(x.get('e')==e['id'] for x in d['certs']):
                         d['certs'].append({'id':str(uuid.uuid4()),'u':e['u'],'e':e['id'],'name':next(x for x in d['users'] if x['id']==e['u'])['name'],'title':c.get('title',''),'at':int(time.time()*1000),'validityDays':int(c.get('renew',0)),'expires':0,'status':'eligible','revoked':False})
             elif a=='note':
