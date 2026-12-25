@@ -1,0 +1,27 @@
+name: Django API
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: atlas
+          POSTGRES_PASSWORD: atlas
+          POSTGRES_DB: atlas_test
+        ports: [5432:5432]
+        options: >-
+          --health-cmd "pg_isready -U atlas -d atlas_test"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - run: python manage.py check && python manage.py test
+        env:
+          DATABASE_URL: postgres://atlas:atlas@127.0.0.1:5432/atlas_test
+          DJANGO_SECRET_KEY: ci-only-key
+          DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1
