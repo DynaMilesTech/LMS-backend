@@ -1,0 +1,302 @@
+import copy, hashlib, hmac, json, os, secrets, uuid, time
+import csv, io
+import base64
+from django.db import transaction
+from django.http import JsonResponse
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_GET, require_POST
+from .models import Workspace, UploadedAsset
+
+def err(message, status=400): return JsonResponse({'error':message},status=status)
+def can(u,p): return u and (u.get('role')=='owner' or (u.get('role')=='admin' and p in u.get('permissions',[])))
+def get_user(data, request):
+    ident=request.session.get('atlas_user')
+    return next((x for x in data.get('users',[]) if x.get('id')==ident and x.get('active')),None)
+def safe_view(data,u):
+    out=copy.deepcopy(data); out['me']=u['id']; staff=u.get('role')!='student'; manage=can(u,'Students'); reports=can(u,'Reports'); edit=can(u,'Courses')
+    out['users']=[{k:v for k,v in x.items() if k not in ('password','mfaSecret','mfaPending')} for x in data.get('users',[]) if staff or x['id']==u['id']]
+    out['courses']=[c for c in data.get('courses',[]) if staff or any(e.get('u')==u['id'] and e.get('c')==c.get('id') for e in data.get('enrollments',[]))]
+    out['enrollments']=[{**e,'notes':e.get('notes',{}) if e.get('u')==u['id'] else {}} for e in data.get('enrollments',[]) if manage or reports or e.get('u')==u['id']]
+    for e in out['enrollments']:
+        c=next((c for c in out['courses'] if c.get('id')==e.get('c') and c.get('version',1)==e.get('version',1)),None)
+        today=time.strftime('%Y-%m-%d',time.gmtime())
+        e['allowed']=bool(e.get('active',True) and (not e.get('start') or e['start']<=today) and (not e.get('expiry') or e['expiry']>=today) and c)
+        e['completed']=bool(c and c.get('lessons') and all(x.get('id') in e.get('done',[]) for x in c['lessons']))
+    visible={e.get('c') for e in out['enrollments']}
+    out['courses']=[c for c in out['courses'] if staff or c.get('id') in visible]
+    if not edit:
+        for c in out['courses']:
+            for lesson in c.get('lessons',[]):
+                for key in ('answer','explanation'):
+                    lesson.pop(key,None)
+                for q in lesson.get('questions',[]): q.pop('answer',None); q.pop('explanation',None)
+            for module in c.get('modules',[]):
+                for lesson in module.get('lessons',[]):
+                    lesson.pop('answer',None); lesson.pop('explanation',None)
+                    for q in lesson.get('questions',[]): q.pop('answer',None); q.pop('explanation',None)
+    out['bank']=data.get('bank',[]) if edit else []
+    out['history']=data.get('history',[]) if edit else []
+    out['certs']=[c for c in data.get('certs',[]) if manage or reports or c.get('u')==u['id']]
+    out['alerts']=[a for a in data.get('alerts',[]) if a.get('u')==u['id']][-100:][::-1]
+    out['audit']=data.get('audit',[]) if reports else []
+    out['security']={'mfaEnabled':bool(u.get('mfaSecret')),'mfaPending':bool(u.get('mfaPending')),'setupSecret':u.get('mfaPending','')}
+    out['mail']=bool(os.environ.get('SMTP_HOST'))
+    return out
+@require_GET
+def health(request): return JsonResponse({'ok':True,'service':'atlas-django-api'})
+@csrf_exempt
+@require_POST
+def login_view(request):
+    try: b=json.loads(request.body); w=Workspace.objects.get(pk='default')
+    except Exception: return err('Workspace is not initialized',503)
+    u=next((x for x in w.payload.get('users',[]) if x.get('email')==str(b.get('email','')).strip().lower() and x.get('active')),None)
+    try:
+        salt,digest=u['password'].split(':',1); got=hashlib.scrypt(str(b.get('password','')).encode(),salt=salt.encode(),n=16384,r=8,p=1,dklen=32).hex(); ok=hmac.compare_digest(got,digest)
+    except Exception: ok=False
+    if not ok: return err('Invalid credentials or disabled account',401)
+    if u.get('mfaSecret'):
+        import pyotp
+        if not pyotp.TOTP(u['mfaSecret']).verify(str(b.get('otp','')),valid_window=1): return err('Authenticator code required or invalid',401)
+    request.session.cycle_key(); request.session['atlas_user']=u['id']; request.session.set_expiry(43200); return JsonResponse(safe_view(w.payload,u))
+@csrf_exempt
+@require_POST
+def logout_view(request): request.session.flush(); return JsonResponse({})
+@require_GET
+def state_view_api(request):
+    try: data=Workspace.objects.get(pk='default').payload
+    except Workspace.DoesNotExist: return JsonResponse({},status=401)
+    u=get_user(data,request); return JsonResponse(safe_view(data,u)) if u else JsonResponse({})
+@csrf_exempt
+@require_POST
+def action_view(request):
+    try: b=json.loads(request.body)
+    except Exception: return err('Invalid JSON')
+    with transaction.atomic():
+        try: w=Workspace.objects.select_for_update().get(pk='default')
+        except Workspace.DoesNotExist: return err('Workspace is not initialized',503)
+        d=w.payload; u=get_user(d,request)
+        if not u: return err('Please sign in again',401)
+        a=b.get('action'); ident=b.get('id')
+        try:
+            if a in ('student','admin','import'):
+                if a=='admin' and u.get('role')!='owner': raise ValueError('Access denied')
+                if not can(u,'Students'): raise ValueError('Access denied')
+                rows=list(csv.DictReader(io.StringIO(b['csv']))) if a=='import' else [b]
+                if not rows or len(rows)>200: raise ValueError('Use 1–200 rows')
+                for row in rows:
+                    email=str(row.get('email','')).strip().lower(); password=str(row.get('password','')); name=str(row.get('name','')).strip()
+                    old=next((x for x in d['users'] if x['id']==row.get('id')),None)
+                    if not name or not email or any(x['email']==email and x is not old for x in d['users']): raise ValueError('Check name and unique email')
+                    if old:
+                        if a=='import' or old.get('role')!=a: raise ValueError('Invalid account update')
+                        old.update(name=name,email=email,group=row.get('group',''))
+                        if password:
+                            if len(password)<10: raise ValueError('Use 10–200 characters')
+                            salt=secrets.token_hex(16); old['password']=salt+':'+hashlib.scrypt(password.encode(),salt=salt.encode(),n=16384,r=8,p=1,dklen=32).hex()
+                        if a=='admin': old['permissions']=[p for p in row.get('permissions',[]) if p in ('Students','Courses','Reports','Support','Communications')]
+                        continue
+                    if len(password)<10: raise ValueError('Use 10–200 characters')
+                    salt=secrets.token_hex(16); digest=hashlib.scrypt(password.encode(),salt=salt.encode(),n=16384,r=8,p=1,dklen=32).hex()
+                    d['users'].append({'id':str(uuid.uuid4()),'name':name,'email':email,'password':salt+':'+digest,'role':'admin' if a=='admin' else 'student','group':row.get('group',''),'active':True,'permissions':row.get('permissions',[]) if a=='admin' else [],'last':0})
+            elif a=='toggle':
+                if not can(u,'Students'): raise ValueError('Access denied')
+                x=next(x for x in d['users'] if x['id']==ident); x['active']=not x.get('active',True)
+            elif a=='publish':
+                if not can(u,'Courses'): raise ValueError('Access denied')
+                x=next(x for x in d['courses'] if x['id']==ident); x['published']=not x.get('published',False)
+            elif a=='course':
+                if not can(u,'Courses'): raise ValueError('Access denied')
+                c=b.get('course',b); c={**c,'id':c.get('id') or str(uuid.uuid4()),'version':int(c.get('version',1))}
+                c['modules']=c.get('modules',[]); c['lessons']=c.get('lessons') or [l for m in c['modules'] for l in m.get('lessons',[])]
+                old=next((x for x in d['courses'] if x['id']==c['id']),None)
+                if old: d['history'].append(old); d['courses'][d['courses'].index(old)]={**c,'version':old.get('version',1)+1}
+                else: d['courses'].append(c)
+            elif a=='access':
+                if not can(u,'Students'): raise ValueError('Access denied')
+                e=next(x for x in d['enrollments'] if x['id']==ident); e.update({k:b[k] for k in ('active','start','due','expiry') if k in b})
+            elif a=='assign':
+                if not can(u,'Students'): raise ValueError('Access denied')
+                made=0
+                for uid in b.get('users',[]):
+                    for cid in b.get('courses',[]):
+                        c=next(x for x in d['courses'] if x['id']==cid and x.get('published'))
+                        if not any(e['u']==uid and e['c']==cid and e.get('active') for e in d['enrollments']):
+                            d['enrollments'].append({'id':str(uuid.uuid4()),'u':uid,'c':cid,'version':c.get('version',1),'active':True,'done':[],'attempts':[],'notes':{},'logs':[],'seconds':0,'created':int(time.time()*1000)}); made+=1
+                if not made: raise ValueError('No new enrollments')
+            elif a in ('complete','tick'):
+                e=next(x for x in d['enrollments'] if x['id']==ident and (x['u']==u['id'] or can(u,'Students')))
+                c=next(x for x in d['courses'] if x['id']==e['c']); lesson=next(x for x in c.get('lessons',[]) if x['id']==b['l'])
+                if a=='tick':
+                    seconds=0 if b.get('initial') else 10; e['seconds']=e.get('seconds',0)+seconds
+                    e['current']=lesson['id']; e.setdefault('position',{})[lesson['id']]=b.get('position',0) or 0
+                    logs=e.setdefault('logs',[]); log=next((x for x in logs if x.get('l')==lesson['id'] and x.get('date')==time.strftime('%Y-%m-%d',time.gmtime())),None)
+                    if not log: log={'l':lesson['id'],'date':time.strftime('%Y-%m-%d',time.gmtime()),'seconds':0}; logs.append(log)
+                    log['seconds']+=seconds
+                elif lesson.get('type')=='Quiz':
+                    answers=b.get('answers',[]); questions=lesson.get('questions',[])
+                    if len(answers)!=len(questions): raise ValueError('Answer all questions')
+                    canonical=lambda x: sorted(x) if isinstance(x,list) else x
+                    score=round(100*sum(canonical(answer)==canonical(q.get('answer')) for answer,q in zip(answers,questions))/max(1,len(questions)))
+                    e.setdefault('attempts',[]).append({'l':lesson['id'],'at':int(time.time()*1000),'score':score,'answers':answers})
+                    if score>=int(c.get('pass',70)) and lesson['id'] not in e['done']: e['done'].append(lesson['id'])
+                elif lesson['id'] not in e['done']: e['done'].append(lesson['id'])
+                if all(x['id'] in e.get('done',[]) for x in c.get('lessons',[])) and any(x.get('type')=='Quiz' for x in c.get('lessons',[])) and not any(x.get('e')==e['id'] for x in d['certs']):
+                    d['certs'].append({'id':str(uuid.uuid4()),'u':u['id'],'e':e['id'],'name':u['name'],'title':c.get('title',''),'at':int(time.time()*1000),'status':'eligible','revoked':False})
+            elif a=='note':
+                e=next(x for x in d['enrollments'] if x['id']==ident and x['u']==u['id']); e.setdefault('notes',{})[b['l']]={'text':b.get('text',''),'bookmark':bool(b.get('bookmark'))}
+            elif a=='certificate_request':
+                c=next(x for x in d['certs'] if x['id']==ident and x['u']==u['id']); c['status']='requested'
+            elif a in ('certificate_approve','certificate_reject','revoke'):
+                if not can(u,'Students'): raise ValueError('Access denied')
+                c=next(x for x in d['certs'] if x['id']==ident)
+                if a=='certificate_approve': c.update(status='approved',approvedAt=int(time.time()*1000))
+                elif a=='certificate_reject': c.update(status='rejected',reason=b.get('reason',''))
+                else: c['revoked']=True
+            elif a=='settings':
+                if u.get('role')!='owner': raise ValueError('Access denied')
+                d['settings'].update({k:b[k] for k in ('brand','survey','signature') if k in b})
+            elif a=='password':
+                x=next(x for x in d['users'] if x['id']==u['id']); salt,digest=x['password'].split(':',1)
+                if not hmac.compare_digest(hashlib.scrypt(str(b.get('old','')).encode(),salt=salt.encode(),n=16384,r=8,p=1,dklen=32).hex(),digest): raise ValueError('Incorrect current password')
+                new=str(b.get('password',''))
+                if len(new)<10: raise ValueError('Use 10–200 characters')
+                salt=secrets.token_hex(16); x['password']=salt+':'+hashlib.scrypt(new.encode(),salt=salt.encode(),n=16384,r=8,p=1,dklen=32).hex()
+            elif a in ('mfa_start','mfa_enable','mfa_disable'):
+                if u.get('role')=='student': raise ValueError('MFA is available for administrators only')
+                import pyotp
+                if a=='mfa_start':
+                    u['mfaPending']=pyotp.random_base32(); d['mfaSetupUri']=pyotp.TOTP(u['mfaPending']).provisioning_uri(u['email'],issuer_name=d.get('settings',{}).get('brand','Atlas'))
+                elif a=='mfa_enable':
+                    secret=u.get('mfaPending')
+                    if not secret or not pyotp.TOTP(secret).verify(str(b.get('code','')),valid_window=1): raise ValueError('Invalid authenticator code')
+                    u['mfaSecret']=secret; u.pop('mfaPending',None); d.pop('mfaSetupUri',None)
+                else:
+                    if not u.get('mfaSecret') or not pyotp.TOTP(u['mfaSecret']).verify(str(b.get('code','')),valid_window=1): raise ValueError('Invalid authenticator code')
+                    u.pop('mfaSecret',None); u.pop('mfaPending',None)
+            elif a=='event':
+                if not can(u,'Communications'): raise ValueError('Access denied')
+                d['events'].append({'id':str(uuid.uuid4()),'title':b['title'],'date':b['date']})
+            elif a=='announce':
+                if not can(u,'Communications'): raise ValueError('Access denied')
+                for x in d['users']:
+                    if x.get('role')=='student' and (not b.get('group') or x.get('group')==b['group']): d['alerts'].append({'id':str(uuid.uuid4()),'u':x['id'],'text':b['text'],'read':False,'at':int(time.time()*1000)})
+            elif a=='read':
+                for x in d['alerts']:
+                    if x.get('u')==u['id']: x['read']=True
+            elif a=='bank':
+                if not can(u,'Courses'): raise ValueError('Access denied')
+                row={**b,'id':ident or str(uuid.uuid4())}; d['bank']=[x for x in d['bank'] if x['id']!=row['id']]+[row]
+            elif a=='path':
+                if not can(u,'Courses'): raise ValueError('Access denied')
+                row={**b,'id':ident or str(uuid.uuid4())}; d['paths']=[x for x in d['paths'] if x['id']!=row['id']]+[row]
+            elif a=='ticket':
+                row={'id':str(uuid.uuid4()),'u':u['id'],'at':int(time.time()*1000),'status':'Open','subject':b['subject'],'context':b.get('context',''),'messages':[{'name':u['name'],'text':b['text']}]}; d['tickets'].append(row)
+            elif a=='reply':
+                t=next(x for x in d['tickets'] if x['id']==ident)
+                if t['u']!=u['id'] and not can(u,'Support'): raise ValueError('Access denied')
+                if b.get('text'): t['messages'].append({'name':u['name'],'text':b['text']})
+                if can(u,'Support'): t['status']=b.get('status',t['status'])
+            elif a=='feedback':
+                e=next(x for x in d['enrollments'] if x['id']==ident and x['u']==u['id']); e['feedback']=b.get('text','')
+            elif a=='remove':
+                collection=b.get('collection'); rights={'rules':'Communications','events':'Communications','jobs':'Reports','paths':'Courses','bank':'Courses','tickets':'Support'}
+                if collection not in rights or not can(u,rights[collection]): raise ValueError('Access denied')
+                d[collection]=[x for x in d.get(collection,[]) if x.get('id')!=ident]
+            elif a=='rule':
+                if not can(u,'Communications'): raise ValueError('Access denied')
+                d['rules'].append({**b,'id':str(uuid.uuid4()),'sent':[]})
+            elif a=='job':
+                if not can(u,'Reports'): raise ValueError('Access denied')
+                d['jobs'].append({**b,'id':str(uuid.uuid4()),'u':u['id'],'next':int(time.time()*1000)+86400000*int(b.get('days',1))})
+            else: raise ValueError('Action not migrated yet: '+str(a))
+            w.payload=d; w.save(update_fields=['payload','updated_at']); return JsonResponse(safe_view(d,u))
+        except (ValueError,KeyError,StopIteration) as ex: return err(str(ex))
+
+@csrf_exempt
+@require_POST
+def upload_view(request):
+    try: data=Workspace.objects.get(pk='default').payload
+    except Workspace.DoesNotExist: return err('Workspace is not initialized',503)
+    u=get_user(data,request)
+    if not u: return err('Please sign in again',401)
+    if not can(u,'Courses'): return err('Access denied',403)
+    if not request.FILES: return err('Select a file')
+    f=next(iter(request.FILES.values()))
+    if f.size>250*1024*1024: return err('File exceeds 250 MB')
+    ext=f.name.rsplit('.',1)[-1].lower()
+    if ext not in ('mp4','webm','pdf','mp3','png','jpg','jpeg','webp','pptx','docx'): return err('Unsupported file type')
+    header=f.read(16); f.seek(0)
+    signatures={'png':header.startswith(b'\x89PNG\r\n\x1a\n'),'jpg':header.startswith(b'\xff\xd8\xff'),'jpeg':header.startswith(b'\xff\xd8\xff'),'webp':header[:4]==b'RIFF' and header[8:12]==b'WEBP','pdf':header.startswith(b'%PDF-'),'mp4':header[4:8]==b'ftyp','webm':header.startswith(b'\x1aE\xdf\xa3'),'mp3':header.startswith(b'ID3') or (len(header)>1 and header[0]==255 and header[1]&224==224),'docx':header.startswith(b'PK\x03\x04'),'pptx':header.startswith(b'PK\x03\x04')}
+    if not signatures[ext]: return err('File content does not match its extension')
+    asset=UploadedAsset.objects.create(file=f)
+    return JsonResponse({'file':asset.file.name.rsplit('/',1)[-1]})
+
+@require_GET
+def file_view(request,name):
+    from django.http import FileResponse
+    try: data=Workspace.objects.get(pk='default').payload
+    except Workspace.DoesNotExist: return err('Workspace is not initialized',503)
+    u=get_user(data,request)
+    if not u: return err('Please sign in again',401)
+    try: asset=UploadedAsset.objects.get(file__endswith=name)
+    except UploadedAsset.DoesNotExist: return err('File not found',404)
+    refs=[]
+    for course in data.get('courses',[]):
+        if course.get('cover')==name: refs.append((course,None))
+        for lesson in course.get('lessons',[]):
+            if lesson.get('file')==name or any(x.get('file')==name for x in lesson.get('resources',[])): refs.append((course,lesson))
+    if not can(u,'Courses') and not any((not lesson and (u.get('role')!='student' or any(e.get('u')==u['id'] and e.get('c')==course['id'] for e in data.get('enrollments',[])))) or (lesson and any(e.get('u')==u['id'] and e.get('c')==course['id'] and (not course.get('sequence') or all(l.get('id') in e.get('done',[]) for l in course.get('lessons',[])[:course['lessons'].index(lesson)])) for e in data.get('enrollments',[]))) for course,lesson in refs): return err('Access denied',403)
+    return FileResponse(asset.file.open('rb'))
+
+@require_GET
+def verify_view(request,ident):
+    from django.http import HttpResponse
+    try: data=Workspace.objects.get(pk='default').payload
+    except Workspace.DoesNotExist: return err('Certificate not found',404)
+    cert=next((x for x in data.get('certs',[]) if x.get('id')==ident and x.get('status')=='approved'),None)
+    if not cert: return err('Certificate not found',404)
+    status='Revoked' if cert.get('revoked') else 'Valid'
+    return HttpResponse('\n'.join([data.get('settings',{}).get('brand','Atlas'),status,cert.get('name',''),cert.get('title',''),str(cert.get('approvedAt',cert.get('at',''))),ident]),content_type='text/plain')
+
+@require_GET
+def certificate_view(request,ident):
+    from django.http import HttpResponse
+    from reportlab.pdfgen import canvas
+    from io import BytesIO
+    try: data=Workspace.objects.get(pk='default').payload
+    except Workspace.DoesNotExist: return err('Certificate not found',404)
+    u=get_user(data,request); cert=next((x for x in data.get('certs',[]) if x.get('id')==ident and x.get('status')=='approved' and not x.get('revoked')),None)
+    if not u or not cert or (cert.get('u')!=u['id'] and not can(u,'Students') and not can(u,'Reports')): return err('Certificate is not available',403)
+    buff=BytesIO(); doc=canvas.Canvas(buff,pagesize=(792,612)); doc.setStrokeColorRGB(.06,.45,.38); doc.rect(24,24,744,564); doc.setFillColorRGB(.07,.23,.26)
+    for y,size,text in [(480,22,data.get('settings',{}).get('brand','Atlas')),(400,36,'Certificate of Completion'),(330,16,'Presented to'),(275,30,cert.get('name','')),(220,20,cert.get('title','')),(160,15,data.get('settings',{}).get('signature','Learning team'))]: doc.setFont('Helvetica',size); doc.drawCentredString(396,y,str(text))
+    doc.save(); return HttpResponse(buff.getvalue(),content_type='application/pdf')
+
+@require_GET
+def report_view(request,fmt):
+    from django.http import HttpResponse
+    from reportlab.pdfgen import canvas
+    from io import BytesIO
+    if fmt not in ('csv','xlsx','pdf'): return err('Invalid report format')
+    try: data=Workspace.objects.get(pk='default').payload
+    except Workspace.DoesNotExist: return err('Workspace is not initialized',503)
+    u=get_user(data,request)
+    if not u: return err('Please sign in again',401)
+    if not can(u,'Reports'): return err('Access denied',403)
+    people={x['id']:x for x in data.get('users',[])}; courses={x['id']:x for x in data.get('courses',[])}
+    rows=[['Student','Email','Group','Course','Progress','Completed lessons','Total lessons']]
+    for e in data.get('enrollments',[]):
+        p=people.get(e.get('u'),{}); c=courses.get(e.get('c'),{}); total=len(c.get('lessons',[])); done=len(e.get('done',[]))
+        rows.append([p.get('name',''),p.get('email',''),p.get('group',''),c.get('title',''),round(done*100/total) if total else 0,done,total])
+    if fmt=='csv':
+        import csv
+        buff=io.StringIO(); csv.writer(buff).writerows(rows); response=HttpResponse(buff.getvalue(),content_type='text/csv'); response['Content-Disposition']='attachment; filename="atlas-report.csv"'; return response
+    if fmt=='xlsx':
+        from openpyxl import Workbook
+        wb=Workbook(); ws=wb.active
+        for row in rows: ws.append(row)
+        buff=BytesIO(); wb.save(buff); response=HttpResponse(buff.getvalue(),content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'); response['Content-Disposition']='attachment; filename="atlas-report.xlsx"'; return response
+    buff=BytesIO(); doc=canvas.Canvas(buff); y=800
+    for row in rows:
+        doc.drawString(35,y,' | '.join(str(x) for x in row)[:130]); y-=20
+        if y<40: doc.showPage(); y=800
+    doc.save(); response=HttpResponse(buff.getvalue(),content_type='application/pdf'); response['Content-Disposition']='attachment; filename="atlas-report.pdf"'; return response
