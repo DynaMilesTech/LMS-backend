@@ -1,7 +1,8 @@
 import hashlib, json, secrets
+from unittest import skipUnless
 from concurrent.futures import ThreadPoolExecutor
 from django.db import close_old_connections, connection
-from django.test import TestCase, TransactionTestCase, Client, skipUnless
+from django.test import TestCase, TransactionTestCase, Client
 from .models import Workspace
 
 def pw(value):
