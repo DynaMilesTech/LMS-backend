@@ -85,7 +85,7 @@ class AtlasApiTests(TestCase):
         self.assertEqual(state['courses'][0]['lessons'][0]['text'],'Updated first lesson')
         self.assertEqual(state['enrollments'][0]['done'],['lesson-a'])
         self.assertFalse(state['enrollments'][0]['completed'])
-    def test_completed_enrollment_gets_metadata_only_course_edits(self):
+    def test_completed_enrollment_gets_course_edits_and_keeps_matching_completions(self):
         lesson={'id':'lesson-a','title':'First','module':'Basics','type':'Reading','text':'Lesson content'}
         data=Workspace.objects.get(pk='default').payload
         data['courses'][0].update(description='Original description',modules=[{'id':'module-1','title':'Basics','description':'','lessons':[lesson]}],lessons=[lesson])
@@ -98,7 +98,8 @@ class AtlasApiTests(TestCase):
         self.assertEqual(self.client.post('/action',data=json.dumps({'action':'complete','id':enrollment,'l':'lesson-a'}),content_type='application/json').status_code,200)
         self.client.post('/logout',data='{}',content_type='application/json')
         self.client.post('/login',data=json.dumps({'email':self.owner['email'],'password':'OwnerTesting!23'}),content_type='application/json')
-        edit={'action':'course','id':self.course['id'],'version':1,'title':'Pilot','description':'New course overview','published':True,'pass':70,'limit':3,'renew':0,'sequence':True,'modules':[{'id':'module-1','title':'Basics','description':'','lessons':[lesson]}],'lessons':[lesson]}
+        updated_lesson={**lesson,'text':'Updated lesson content'}
+        edit={'action':'course','id':self.course['id'],'version':1,'title':'Pilot','description':'New course overview','published':True,'pass':70,'limit':3,'renew':0,'sequence':True,'modules':[{'id':'module-1','title':'Basics','description':'','lessons':[updated_lesson]}],'lessons':[updated_lesson]}
         updated=self.client.post('/action',data=json.dumps(edit),content_type='application/json')
         self.assertEqual(updated.status_code,200,updated.content)
         row=next(e for e in updated.json()['enrollments'] if e['id']==enrollment)
@@ -108,6 +109,7 @@ class AtlasApiTests(TestCase):
         self.client.post('/login',data=json.dumps({'email':self.student['email'],'password':'StudentTest!23'}),content_type='application/json')
         state=self.client.get('/state').json()
         self.assertEqual(state['courses'][0]['description'],'New course overview')
+        self.assertEqual(state['courses'][0]['lessons'][0]['text'],'Updated lesson content')
         self.assertTrue(state['enrollments'][0]['completed'])
     def test_student_cannot_toggle_users_and_owner_can_enroll(self):
         self.client.post('/login',data=json.dumps({'email':self.student['email'],'password':'StudentTest!23'}),content_type='application/json')

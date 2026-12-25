@@ -174,13 +174,12 @@ def action_view(request):
                 if old:
                     mode=b.get('mode') or 'Update'
                     if mode not in ('Keep','Update','Restart'): raise ValueError('Invalid course update option')
-                    content_unchanged=old.get('modules',[])==c.get('modules',[]) and old.get('lessons',[])==c.get('lessons',[])
                     prior=copy.deepcopy(old); d['history'].append(prior); updated={**c,'version':old.get('version',1)+1}; d['courses'][d['courses'].index(old)]=updated
                     for e in d['enrollments']:
                         if e.get('c')!=old['id']: continue
                         if mode=='Restart':
                             d.setdefault('archived',[]).append(copy.deepcopy(e)); e.update(version=updated['version'],created=int(time.time()*1000),done=[],attempts=[],notes={},logs=[],seconds=0,completed=None,updated=None,current=None,position={})
-                        elif mode=='Update' and (not e.get('completed') or content_unchanged):
+                        elif mode=='Update':
                             e['version']=updated['version']
                             e['done']=[lid for lid in e.get('done',[]) if any(l.get('id')==lid for l in updated['lessons'])]
                             e['attempts']=[x for x in e.get('attempts',[]) if any(l.get('id')==x.get('l') and l.get('type')=='Quiz' for l in updated['lessons'])]
