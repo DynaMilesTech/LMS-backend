@@ -1,6 +1,7 @@
 import copy, hashlib, hmac, json, os, secrets, uuid, time
 import csv, io
 import base64
+import re
 from datetime import date
 from django.db import transaction
 from django.http import JsonResponse
@@ -130,6 +131,24 @@ def action_view(request):
                 if not can(u,'Courses'): raise ValueError('Access denied')
                 c=b.get('course',b); c={**c,'id':c.get('id') or str(uuid.uuid4()),'version':int(c.get('version',1))}
                 c['modules']=c.get('modules',[]); c['lessons']=c.get('lessons') or [l for m in c['modules'] for l in m.get('lessons',[])]
+                if not str(c.get('title','')).strip() or not c['modules'] or len(c['modules'])>100 or len(c['lessons'])>1000: raise ValueError('Add course modules and lessons')
+                if not 1<=int(c.get('pass',0))<=100 or int(c.get('limit',-1))<0 or int(c.get('renew',-1))<0: raise ValueError('Check course details and lessons')
+                for module in c['modules']:
+                    if not str(module.get('title','')).strip() or not module.get('lessons'): raise ValueError('Every module needs a title and lesson')
+                if len({x.get('id') for x in c['lessons']})!=len(c['lessons']): raise ValueError('Duplicate lesson IDs')
+                asset_names={x.file.name.rsplit('/',1)[-1] for x in UploadedAsset.objects.all()}
+                if c.get('cover') and c['cover'] not in asset_names: raise ValueError('Upload the course cover before saving')
+                for lesson in c['lessons']:
+                    if lesson.get('type') not in ('Reading','Video','Resource','Quiz') or not str(lesson.get('title','')).strip(): raise ValueError('Invalid lesson format')
+                    if lesson.get('type')=='Quiz':
+                        for question in lesson.get('questions',[]):
+                            options=question.get('options',[]); answer=question.get('answer')
+                            if not question.get('title') or len(options)<2 or (isinstance(answer,list) and (not answer or len(set(answer))!=len(answer) or any(not isinstance(x,int) or x<0 or x>=len(options) for x in answer))) or (not isinstance(answer,list) and (not isinstance(answer,int) or answer<0 or answer>=len(options))): raise ValueError('Check question, options and correct answer')
+                        if not lesson.get('questions'): raise ValueError('Add quiz questions')
+                    elif not (str(lesson.get('text','')).strip() or lesson.get('file') or lesson.get('youtubeId') or lesson.get('resources')): raise ValueError('Add lesson text, upload a file or enter a YouTube video')
+                    if lesson.get('file') and lesson['file'] not in asset_names: raise ValueError('Upload the lesson attachment before saving')
+                    if len(lesson.get('resources',[]))>20 or any(x.get('file') not in asset_names for x in lesson.get('resources',[])): raise ValueError('Upload each lesson resource before saving')
+                    if lesson.get('youtubeId') and not re.match(r'^(?:[A-Za-z0-9_-]{11}|https?://)',str(lesson['youtubeId'])): raise ValueError('Enter a valid YouTube URL or video ID')
                 old=next((x for x in d['courses'] if x['id']==c['id']),None)
                 if old:
                     if b.get('mode') not in (None,'Keep','Update','Restart'): raise ValueError('Invalid course update option')
@@ -160,13 +179,21 @@ def action_view(request):
                 e.update({k:b[k] for k in ('active','start','due','expiry') if k in b})
             elif a=='assign':
                 if not can(u,'Students'): raise ValueError('Access denied')
+                for key in ('start','due','expiry'):
+                    value=b.get(key)
+                    if value:
+                        try:
+                            if date.fromisoformat(value).isoformat()!=value: raise ValueError('Invalid date')
+                        except (TypeError,ValueError): raise ValueError('Invalid date')
+                if b.get('start') and b.get('expiry') and b['start']>b['expiry']: raise ValueError('End date must follow start date')
+                if b.get('due') and ((b.get('start') and b['due']<b['start']) or (b.get('expiry') and b['due']>b['expiry'])): raise ValueError('Deadline must fall within access dates')
                 made=0
                 for uid in b.get('users',[]):
                     for cid in b.get('courses',[]):
                         c=next(x for x in d['courses'] if x['id']==cid and x.get('published'))
                         student=next(x for x in d['users'] if x['id']==uid and x.get('role')=='student' and x.get('active'))
                         if not any(e['u']==uid and e['c']==cid and e.get('active') for e in d['enrollments']):
-                            d['enrollments'].append({'id':str(uuid.uuid4()),'u':uid,'c':cid,'version':c.get('version',1),'active':True,'done':[],'attempts':[],'notes':{},'logs':[],'seconds':0,'created':int(time.time()*1000)}); notify(d,next(x for x in d['users'] if x['id']==uid),'New course assigned: '+c.get('title','')); made+=1
+                            d['enrollments'].append({'id':str(uuid.uuid4()),'u':uid,'c':cid,'version':c.get('version',1),'active':True,'start':b.get('start',''),'due':b.get('due',''),'expiry':b.get('expiry',''),'done':[],'attempts':[],'notes':{},'logs':[],'seconds':0,'created':int(time.time()*1000)}); notify(d,next(x for x in d['users'] if x['id']==uid),'New course assigned: '+c.get('title','')); made+=1
                 if not made: raise ValueError('No new enrollments')
             elif a in ('complete','tick'):
                 e=next(x for x in d['enrollments'] if x['id']==ident and (x['u']==u['id'] or can(u,'Students')))
@@ -202,14 +229,24 @@ def action_view(request):
             elif a=='note':
                 e=next(x for x in d['enrollments'] if x['id']==ident and x['u']==u['id']); e.setdefault('notes',{})[b['l']]={'text':b.get('text',''),'bookmark':bool(b.get('bookmark'))}
             elif a=='certificate_request':
-                c=next(x for x in d['certs'] if x['id']==ident and x['u']==u['id']); c['status']='requested'
+                c=next(x for x in d['certs'] if x['id']==ident and x['u']==u['id'])
+                if c.get('status') not in ('eligible','rejected'): raise ValueError('Certificate is not eligible for a request')
+                c['status']='requested'
+                for admin in d['users']:
+                    if can(admin,'Students'): notify(d,admin,'Certificate approval requested: '+c.get('title',''))
             elif a in ('certificate_approve','certificate_reject','revoke'):
                 if not can(u,'Students'): raise ValueError('Access denied')
                 c=next(x for x in d['certs'] if x['id']==ident)
                 if a=='certificate_approve':
+                    if c.get('status')!='requested': raise ValueError('Certificate is not awaiting approval')
                     approved=int(time.time()*1000); c.update(status='approved',approvedAt=approved,expires=approved+int(c.get('validityDays',0))*86400000 if c.get('validityDays') else 0)
-                elif a=='certificate_reject': c.update(status='rejected',reason=b.get('reason',''))
-                else: c['revoked']=True
+                elif a=='certificate_reject':
+                    if c.get('status')!='requested': raise ValueError('Certificate is not awaiting approval')
+                    if len(b.get('reason',''))>5000: raise ValueError('Reason is too long')
+                    c.update(status='rejected',reason=b.get('reason',''))
+                else:
+                    if c.get('status')!='approved': raise ValueError('Only approved certificates can be revoked')
+                    c['revoked']=True
                 if a in ('certificate_approve','certificate_reject'):
                     student=next((x for x in d['users'] if x['id']==c.get('u')),None)
                     notify(d,student,'Certificate '+('approved' if a=='certificate_approve' else 'rejected')+': '+c.get('title',''))
@@ -239,6 +276,10 @@ def action_view(request):
                     revoke_sessions(u['id'],request.session.session_key)
             elif a=='event':
                 if not can(u,'Communications'): raise ValueError('Access denied')
+                try:
+                    if date.fromisoformat(b['date']).isoformat()!=b['date']: raise ValueError('Invalid event date')
+                except (KeyError,TypeError,ValueError): raise ValueError('Invalid event date')
+                if not str(b.get('title','')).strip() or len(b['title'])>250: raise ValueError('Check event title')
                 d['events'].append({'id':str(uuid.uuid4()),'title':b['title'],'date':b['date']})
             elif a=='announce':
                 if not can(u,'Communications'): raise ValueError('Access denied')
@@ -249,17 +290,22 @@ def action_view(request):
                     if x.get('u')==u['id']: x['read']=True
             elif a=='bank':
                 if not can(u,'Courses'): raise ValueError('Access denied')
+                options=b.get('options',[]); answer=b.get('answer')
+                if not str(b.get('title','')).strip() or len(options)<2 or len(options)>50 or (isinstance(answer,list) and (not answer or len(set(answer))!=len(answer) or any(not isinstance(x,int) or x<0 or x>=len(options) for x in answer))) or (not isinstance(answer,list) and (not isinstance(answer,int) or answer<0 or answer>=len(options))): raise ValueError('Check question, options and correct answer')
                 row={**b,'id':ident or str(uuid.uuid4())}; d['bank']=[x for x in d['bank'] if x['id']!=row['id']]+[row]
             elif a=='path':
                 if not can(u,'Courses'): raise ValueError('Access denied')
+                if not str(b.get('title','')).strip() or not b.get('courses') or len(set(b['courses']))!=len(b['courses']) or any(not any(c.get('id')==cid for c in d['courses']) for cid in b['courses']): raise ValueError('Select valid courses')
                 row={**b,'id':ident or str(uuid.uuid4())}; d['paths']=[x for x in d['paths'] if x['id']!=row['id']]+[row]
             elif a=='ticket':
+                if not str(b.get('subject','')).strip() or not str(b.get('text','')).strip() or len(b.get('subject',''))>250 or len(b.get('text',''))>10000 or len(b.get('context',''))>1000: raise ValueError('Check ticket details')
                 row={'id':str(uuid.uuid4()),'u':u['id'],'at':int(time.time()*1000),'status':'Open','subject':b['subject'],'context':b.get('context',''),'messages':[{'name':u['name'],'text':b['text']}]}; d['tickets'].append(row)
                 for admin in d['users']:
                     if can(admin,'Support'): notify(d,admin,'New concern: '+b['subject'])
             elif a=='reply':
                 t=next(x for x in d['tickets'] if x['id']==ident)
                 if t['u']!=u['id'] and not can(u,'Support'): raise ValueError('Access denied')
+                if len(b.get('text',''))>10000: raise ValueError('Check reply text')
                 if b.get('text'): t['messages'].append({'name':u['name'],'text':b['text']})
                 if can(u,'Support'): t['status']=b.get('status',t['status'])
                 recipient=next((x for x in d['users'] if x['id']==(t['u'] if can(u,'Support') else d['users'][0]['id'])),None)

@@ -34,6 +34,8 @@ class AtlasApiTests(TestCase):
         ok=self.client.post('/action',data=json.dumps({'action':'assign','users':[self.student['id']],'courses':[self.course['id']]}),content_type='application/json',HTTP_X_ATLAS='1')
         self.assertEqual(ok.status_code,200)
         self.assertEqual(len(ok.json()['enrollments']),1)
+        bad=self.client.post('/action',data=json.dumps({'action':'assign','users':[self.student['id']],'courses':[self.course['id']],'start':'2026-02-31'}),content_type='application/json')
+        self.assertEqual(bad.status_code,400)
 
     def test_quiz_completion_certificate_approval_and_download(self):
         payload=Workspace.objects.get(pk='default').payload
@@ -54,6 +56,21 @@ class AtlasApiTests(TestCase):
         self.client.post('/logout',data='{}',content_type='application/json')
         self.client.post('/login',data=json.dumps({'email':self.student['email'],'password':'StudentTest!23'}),content_type='application/json')
         self.assertEqual(self.client.get('/certificate/'+cert['id']).status_code,200)
+
+    def test_sequence_locks_later_lessons_until_previous_completion(self):
+        payload=Workspace.objects.get(pk='default').payload
+        lessons=[{'id':'lesson-1','title':'First','module':'Basics','type':'Reading','text':'First text'},{'id':'lesson-2','title':'Second','module':'Basics','type':'Reading','text':'Secret later text'}]
+        payload['courses'][0].update(sequence=True,lessons=lessons,modules=[{'id':'module-1','title':'Basics','description':'','lessons':lessons}])
+        Workspace.objects.filter(pk='default').update(payload=payload)
+        self.client.post('/login',data=json.dumps({'email':self.owner['email'],'password':'OwnerTesting!23'}),content_type='application/json')
+        assigned=self.client.post('/action',data=json.dumps({'action':'assign','users':[self.student['id']],'courses':[self.course['id']]}),content_type='application/json').json()
+        enrollment=assigned['enrollments'][0]['id']
+        self.client.post('/logout',data='{}',content_type='application/json')
+        self.client.post('/login',data=json.dumps({'email':self.student['email'],'password':'StudentTest!23'}),content_type='application/json')
+        state=self.client.get('/state').json(); second=next(x for x in state['courses'][0]['lessons'] if x['id']=='lesson-2')
+        self.assertTrue(second['locked']); self.assertNotIn('text',second)
+        denied=self.client.post('/action',data=json.dumps({'action':'complete','id':enrollment,'l':'lesson-2'}),content_type='application/json')
+        self.assertEqual(denied.status_code,400)
 
     @override_settings(EMAIL_HOST='smtp.example.test',EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',DEFAULT_FROM_EMAIL='atlas@example.test')
     def test_smtp_queue_worker_sends_and_removes_success(self):
