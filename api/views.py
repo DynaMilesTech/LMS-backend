@@ -9,13 +9,20 @@ from .models import Workspace, UploadedAsset
 
 def err(message, status=400): return JsonResponse({'error':message},status=status)
 def can(u,p): return u and (u.get('role')=='owner' or (u.get('role')=='admin' and p in u.get('permissions',[])))
+def notify(data,user,text,attachment=None):
+    if not user or not user.get('active'): return
+    data.setdefault('alerts',[]).append({'id':str(uuid.uuid4()),'u':user['id'],'text':text,'read':False,'at':int(time.time()*1000)})
+    if os.environ.get('SMTP_HOST'):
+        data.setdefault('mailQueue',[]).append({'id':str(uuid.uuid4()),'to':user['email'],'subject':data.get('settings',{}).get('brand','Atlas')+' learning update','text':text,'attachment':attachment or '', 'attempts':0,'next':int(time.time()*1000)})
 def get_user(data, request):
     ident=request.session.get('atlas_user')
     return next((x for x in data.get('users',[]) if x.get('id')==ident and x.get('active')),None)
 def safe_view(data,u):
     out=copy.deepcopy(data); out['me']=u['id']; staff=u.get('role')!='student'; manage=can(u,'Students'); reports=can(u,'Reports'); edit=can(u,'Courses')
     out['users']=[{k:v for k,v in x.items() if k not in ('password','mfaSecret','mfaPending')} for x in data.get('users',[]) if staff or x['id']==u['id']]
-    out['courses']=[c for c in data.get('courses',[]) if staff or any(e.get('u')==u['id'] and e.get('c')==c.get('id') for e in data.get('enrollments',[]))]
+    assigned=[e for e in data.get('enrollments',[]) if staff or e.get('u')==u['id']]
+    out['courses']=[c for c in data.get('courses',[]) if staff or any(e.get('c')==c.get('id') for e in assigned)]
+    out['history']=[c for c in data.get('history',[]) if edit or any(e.get('c')==c.get('id') and e.get('version')==c.get('version') for e in assigned)]
     out['enrollments']=[{**e,'notes':e.get('notes',{}) if e.get('u')==u['id'] else {}} for e in data.get('enrollments',[]) if manage or reports or e.get('u')==u['id']]
     for e in out['enrollments']:
         c=next((c for c in out['courses'] if c.get('id')==e.get('c') and c.get('version',1)==e.get('version',1)),None)
@@ -26,16 +33,16 @@ def safe_view(data,u):
     out['courses']=[c for c in out['courses'] if staff or c.get('id') in visible]
     if not edit:
         for c in out['courses']:
-            for lesson in c.get('lessons',[]):
+            enrollment=next((e for e in out['enrollments'] if e.get('c')==c.get('id') and e.get('version',1)==c.get('version',1) and e.get('allowed') and e.get('u')==u['id']),None)
+            for index,lesson in enumerate(c.get('lessons',[])):
+                if c.get('sequence') and enrollment and any(prev.get('id') not in enrollment.get('done',[]) for prev in c['lessons'][:index]):
+                    c['lessons'][index]={k:lesson.get(k) for k in ('id','title','module','type')}; c['lessons'][index]['locked']=True; continue
                 for key in ('answer','explanation'):
                     lesson.pop(key,None)
                 for q in lesson.get('questions',[]): q.pop('answer',None); q.pop('explanation',None)
             for module in c.get('modules',[]):
-                for lesson in module.get('lessons',[]):
-                    lesson.pop('answer',None); lesson.pop('explanation',None)
-                    for q in lesson.get('questions',[]): q.pop('answer',None); q.pop('explanation',None)
+                module['lessons']=[next((x for x in c['lessons'] if x.get('id')==lesson.get('id')),lesson) for lesson in module.get('lessons',[])]
     out['bank']=data.get('bank',[]) if edit else []
-    out['history']=data.get('history',[]) if edit else []
     out['certs']=[c for c in data.get('certs',[]) if manage or reports or c.get('u')==u['id']]
     out['alerts']=[a for a in data.get('alerts',[]) if a.get('u')==u['id']][-100:][::-1]
     out['audit']=data.get('audit',[]) if reports else []
@@ -98,6 +105,7 @@ def action_view(request):
                     if len(password)<10: raise ValueError('Use 10–200 characters')
                     salt=secrets.token_hex(16); digest=hashlib.scrypt(password.encode(),salt=salt.encode(),n=16384,r=8,p=1,dklen=32).hex()
                     d['users'].append({'id':str(uuid.uuid4()),'name':name,'email':email,'password':salt+':'+digest,'role':'admin' if a=='admin' else 'student','group':row.get('group',''),'active':True,'permissions':row.get('permissions',[]) if a=='admin' else [],'last':0})
+                    if a!='admin': notify(d,d['users'][-1],'Welcome to '+d.get('settings',{}).get('brand','Atlas')+'. Your account is ready.')
             elif a=='toggle':
                 if not can(u,'Students'): raise ValueError('Access denied')
                 x=next(x for x in d['users'] if x['id']==ident); x['active']=not x.get('active',True)
@@ -109,7 +117,19 @@ def action_view(request):
                 c=b.get('course',b); c={**c,'id':c.get('id') or str(uuid.uuid4()),'version':int(c.get('version',1))}
                 c['modules']=c.get('modules',[]); c['lessons']=c.get('lessons') or [l for m in c['modules'] for l in m.get('lessons',[])]
                 old=next((x for x in d['courses'] if x['id']==c['id']),None)
-                if old: d['history'].append(old); d['courses'][d['courses'].index(old)]={**c,'version':old.get('version',1)+1}
+                if old:
+                    if b.get('mode') not in (None,'Keep','Update','Restart'): raise ValueError('Invalid course update option')
+                    prior=copy.deepcopy(old); d['history'].append(prior); updated={**c,'version':old.get('version',1)+1}; d['courses'][d['courses'].index(old)]=updated
+                    for e in d['enrollments']:
+                        if e.get('c')!=old['id']: continue
+                        if b.get('mode')=='Restart':
+                            d.setdefault('archived',[]).append(copy.deepcopy(e)); e.update(version=updated['version'],created=int(time.time()*1000),done=[],attempts=[],notes={},logs=[],seconds=0,completed=None,updated=None,current=None,position={})
+                        elif b.get('mode')=='Update' and not e.get('completed'):
+                            e['version']=updated['version']; e['done']=[lid for lid in e.get('done',[]) if any(l.get('id')==lid for l in updated['lessons'])]
+                            e['attempts']=[x for x in e.get('attempts',[]) if any(l.get('id')==x.get('l') and l.get('type')=='Quiz' for l in updated['lessons'])]
+                        if b.get('mode') in ('Update','Restart'):
+                            student=next((x for x in d['users'] if x['id']==e['u']),None)
+                            notify(d,student,'Course updated: '+updated.get('title',''))
                 else: d['courses'].append(c)
             elif a=='access':
                 if not can(u,'Students'): raise ValueError('Access denied')
@@ -121,7 +141,7 @@ def action_view(request):
                     for cid in b.get('courses',[]):
                         c=next(x for x in d['courses'] if x['id']==cid and x.get('published'))
                         if not any(e['u']==uid and e['c']==cid and e.get('active') for e in d['enrollments']):
-                            d['enrollments'].append({'id':str(uuid.uuid4()),'u':uid,'c':cid,'version':c.get('version',1),'active':True,'done':[],'attempts':[],'notes':{},'logs':[],'seconds':0,'created':int(time.time()*1000)}); made+=1
+                            d['enrollments'].append({'id':str(uuid.uuid4()),'u':uid,'c':cid,'version':c.get('version',1),'active':True,'done':[],'attempts':[],'notes':{},'logs':[],'seconds':0,'created':int(time.time()*1000)}); notify(d,next(x for x in d['users'] if x['id']==uid),'New course assigned: '+c.get('title','')); made+=1
                 if not made: raise ValueError('No new enrollments')
             elif a in ('complete','tick'):
                 e=next(x for x in d['enrollments'] if x['id']==ident and (x['u']==u['id'] or can(u,'Students')))
@@ -140,8 +160,10 @@ def action_view(request):
                     e.setdefault('attempts',[]).append({'l':lesson['id'],'at':int(time.time()*1000),'score':score,'answers':answers})
                     if score>=int(c.get('pass',70)) and lesson['id'] not in e['done']: e['done'].append(lesson['id'])
                 elif lesson['id'] not in e['done']: e['done'].append(lesson['id'])
-                if all(x['id'] in e.get('done',[]) for x in c.get('lessons',[])) and any(x.get('type')=='Quiz' for x in c.get('lessons',[])) and not any(x.get('e')==e['id'] for x in d['certs']):
-                    d['certs'].append({'id':str(uuid.uuid4()),'u':u['id'],'e':e['id'],'name':u['name'],'title':c.get('title',''),'at':int(time.time()*1000),'status':'eligible','revoked':False})
+                if c.get('lessons') and all(x['id'] in e.get('done',[]) for x in c.get('lessons',[])):
+                    if not e.get('completed'): e['completed']=int(time.time()*1000)
+                    if any(x.get('type')=='Quiz' for x in c.get('lessons',[])) and not any(x.get('e')==e['id'] for x in d['certs']):
+                        d['certs'].append({'id':str(uuid.uuid4()),'u':e['u'],'e':e['id'],'name':next(x for x in d['users'] if x['id']==e['u'])['name'],'title':c.get('title',''),'at':int(time.time()*1000),'status':'eligible','revoked':False})
             elif a=='note':
                 e=next(x for x in d['enrollments'] if x['id']==ident and x['u']==u['id']); e.setdefault('notes',{})[b['l']]={'text':b.get('text',''),'bookmark':bool(b.get('bookmark'))}
             elif a=='certificate_request':
@@ -152,6 +174,9 @@ def action_view(request):
                 if a=='certificate_approve': c.update(status='approved',approvedAt=int(time.time()*1000))
                 elif a=='certificate_reject': c.update(status='rejected',reason=b.get('reason',''))
                 else: c['revoked']=True
+                if a in ('certificate_approve','certificate_reject'):
+                    student=next((x for x in d['users'] if x['id']==c.get('u')),None)
+                    notify(d,student,'Certificate '+('approved' if a=='certificate_approve' else 'rejected')+': '+c.get('title',''))
             elif a=='settings':
                 if u.get('role')!='owner': raise ValueError('Access denied')
                 d['settings'].update({k:b[k] for k in ('brand','survey','signature') if k in b})
@@ -191,13 +216,21 @@ def action_view(request):
                 row={**b,'id':ident or str(uuid.uuid4())}; d['paths']=[x for x in d['paths'] if x['id']!=row['id']]+[row]
             elif a=='ticket':
                 row={'id':str(uuid.uuid4()),'u':u['id'],'at':int(time.time()*1000),'status':'Open','subject':b['subject'],'context':b.get('context',''),'messages':[{'name':u['name'],'text':b['text']}]}; d['tickets'].append(row)
+                for admin in d['users']:
+                    if can(admin,'Support'): notify(d,admin,'New concern: '+b['subject'])
             elif a=='reply':
                 t=next(x for x in d['tickets'] if x['id']==ident)
                 if t['u']!=u['id'] and not can(u,'Support'): raise ValueError('Access denied')
                 if b.get('text'): t['messages'].append({'name':u['name'],'text':b['text']})
                 if can(u,'Support'): t['status']=b.get('status',t['status'])
+                recipient=next((x for x in d['users'] if x['id']==(t['u'] if can(u,'Support') else d['users'][0]['id'])),None)
+                if recipient: notify(d,recipient,'Support update: '+t['subject'])
             elif a=='feedback':
-                e=next(x for x in d['enrollments'] if x['id']==ident and x['u']==u['id']); e['feedback']=b.get('text','')
+                e=next(x for x in d['enrollments'] if x['id']==ident and x['u']==u['id'])
+                if not e.get('completed'): raise ValueError('Course feedback is available after completion')
+                rating=int(b.get('rating',0))
+                if rating not in range(1,6): raise ValueError('Select a rating from 1 to 5')
+                e['feedback']={'rating':rating,'text':str(b.get('text','')).strip()}
             elif a=='remove':
                 collection=b.get('collection'); rights={'rules':'Communications','events':'Communications','jobs':'Reports','paths':'Courses','bank':'Courses','tickets':'Support'}
                 if collection not in rights or not can(u,rights[collection]): raise ValueError('Access denied')
@@ -283,10 +316,20 @@ def report_view(request,fmt):
     if not u: return err('Please sign in again',401)
     if not can(u,'Reports'): return err('Access denied',403)
     people={x['id']:x for x in data.get('users',[])}; courses={x['id']:x for x in data.get('courses',[])}
-    rows=[['Student','Email','Group','Course','Progress','Completed lessons','Total lessons']]
+    columns=['Student','Email','Group','Course','Version','Enrolled','Progress','Minutes','Attempts','Scores','Deadline','Updated','Completed','Rating','Feedback','Access']
+    rows=[columns]
     for e in data.get('enrollments',[]):
         p=people.get(e.get('u'),{}); c=courses.get(e.get('c'),{}); total=len(c.get('lessons',[])); done=len(e.get('done',[]))
-        rows.append([p.get('name',''),p.get('email',''),p.get('group',''),c.get('title',''),round(done*100/total) if total else 0,done,total])
+        enrolled=time.strftime('%Y-%m-%d',time.gmtime(int(e.get('created',0))/1000)) if e.get('created') else ''
+        if request.GET.get('c') and request.GET['c']!=e.get('c'): continue
+        if request.GET.get('group') and request.GET['group']!=p.get('group'): continue
+        if request.GET.get('from') and enrolled<request.GET['from']: continue
+        if request.GET.get('to') and enrolled>request.GET['to']: continue
+        updated=e.get('updated') or 0; completed=e.get('completed') or 0
+        values={'Student':p.get('name',''),'Email':p.get('email',''),'Group':p.get('group',''),'Course':c.get('title',''),'Version':e.get('version',''),'Enrolled':enrolled,'Progress':(str(round(done*100/total))+'%') if total else '0%','Minutes':round(e.get('seconds',0)/60),'Attempts':len(e.get('attempts',[])),'Scores':', '.join(str(x.get('score','')) for x in e.get('attempts',[])),'Deadline':e.get('due',''),'Updated':time.strftime('%Y-%m-%d %H:%M:%S',time.gmtime(updated/1000)) if updated else '','Completed':time.strftime('%Y-%m-%d %H:%M:%S',time.gmtime(completed/1000)) if completed else '','Rating':(e.get('feedback') or {}).get('rating',''),'Feedback':(e.get('feedback') or {}).get('text',''),'Access':'Open' if e.get('active',True) and p.get('active') else 'Restricted'}
+        rows.append([values[x] for x in columns])
+    selected=request.GET.get('columns','').split(',') if request.GET.get('columns') else columns
+    selected=[x for x in columns if x in selected]; indices=[columns.index(x) for x in selected]; rows=[[selected[columns.index(x)] for x in selected]]+[[row[i] for i in indices] for row in rows[1:]]
     if fmt=='csv':
         import csv
         buff=io.StringIO(); csv.writer(buff).writerows(rows); response=HttpResponse(buff.getvalue(),content_type='text/csv'); response['Content-Disposition']='attachment; filename="atlas-report.csv"'; return response

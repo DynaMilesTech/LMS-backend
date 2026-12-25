@@ -2,6 +2,7 @@ import csv, io, time
 from django.core.management.base import BaseCommand
 from django.db import transaction
 from api.models import Workspace
+from api.views import notify
 
 class Command(BaseCommand):
     help='Evaluate Atlas automation rules and scheduled report jobs once; run from cron every minute.'
@@ -30,7 +31,7 @@ class Command(BaseCommand):
                         e.update(id=__import__('uuid').uuid4().hex,version=course.get('version',1),created=now,done=[],attempts=[],notes={},logs=[],seconds=0,completed=None,updated=None,current=None,position={})
                     else:
                         target=users.get(d['users'][0]['id']) if rule.get('action')=='Alert admin' and d.get('users') else user
-                        d['alerts'].append({'id':__import__('uuid').uuid4().hex,'u':target['id'],'text':str(rule.get('text','Automation alert'))+' · '+course.get('title','')+' · '+user.get('name',''),'read':False,'at':now})
+                        notify(d,target,str(rule.get('text','Automation alert'))+' · '+course.get('title','')+' · '+user.get('name',''))
             people=users
             for job in d.get('jobs',[]):
                 if int(job.get('next',0))>now: continue
@@ -40,5 +41,5 @@ class Command(BaseCommand):
                     if user and course and (not job.get('c') or job['c']==e['c']) and (not job.get('group') or job['group']==user.get('group')):
                         total=len(course.get('lessons',[])); rows.append([user['name'],user['email'],course.get('title',''),round(100*len(e.get('done',[]))/total) if total else 0])
                 buff=io.StringIO(); csv.writer(buff).writerows(rows); job.update(snapshot=buff.getvalue(),generated=now,next=now+86400000*int(job.get('days',1))); changed=True
-                d['alerts'].append({'id':__import__('uuid').uuid4().hex,'u':job['u'],'text':'Scheduled report is ready in Reports.','read':False,'at':now})
+                notify(d,people.get(job.get('u')),'Scheduled report is ready in Reports.',job['snapshot'])
             if changed: w.payload=d; w.save(update_fields=['payload','updated_at']); self.stdout.write('Atlas automation jobs processed.')
