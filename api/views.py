@@ -107,8 +107,9 @@ def action_view(request):
                     d['users'].append({'id':str(uuid.uuid4()),'name':name,'email':email,'password':salt+':'+digest,'role':'admin' if a=='admin' else 'student','group':row.get('group',''),'active':True,'permissions':row.get('permissions',[]) if a=='admin' else [],'last':0})
                     if a!='admin': notify(d,d['users'][-1],'Welcome to '+d.get('settings',{}).get('brand','Atlas')+'. Your account is ready.')
             elif a=='toggle':
-                if not can(u,'Students'): raise ValueError('Access denied')
-                x=next(x for x in d['users'] if x['id']==ident); x['active']=not x.get('active',True)
+                x=next(x for x in d['users'] if x['id']==ident)
+                if x.get('role')=='owner' or (x.get('role')=='student' and not can(u,'Students')) or (x.get('role')!='student' and u.get('role')!='owner'): raise ValueError('Access denied')
+                x['active']=not x.get('active',True)
             elif a=='publish':
                 if not can(u,'Courses'): raise ValueError('Access denied')
                 x=next(x for x in d['courses'] if x['id']==ident); x['published']=not x.get('published',False)
@@ -133,13 +134,18 @@ def action_view(request):
                 else: d['courses'].append(c)
             elif a=='access':
                 if not can(u,'Students'): raise ValueError('Access denied')
-                e=next(x for x in d['enrollments'] if x['id']==ident); e.update({k:b[k] for k in ('active','start','due','expiry') if k in b})
+                e=next(x for x in d['enrollments'] if x['id']==ident)
+                for key in ('start','due','expiry'):
+                    value=b.get(key)
+                    if value and (not isinstance(value,str) or len(value)!=10 or value[4]!='-' or value[7]!='-'): raise ValueError('Invalid date')
+                e.update({k:b[k] for k in ('active','start','due','expiry') if k in b})
             elif a=='assign':
                 if not can(u,'Students'): raise ValueError('Access denied')
                 made=0
                 for uid in b.get('users',[]):
                     for cid in b.get('courses',[]):
                         c=next(x for x in d['courses'] if x['id']==cid and x.get('published'))
+                        student=next(x for x in d['users'] if x['id']==uid and x.get('role')=='student' and x.get('active'))
                         if not any(e['u']==uid and e['c']==cid and e.get('active') for e in d['enrollments']):
                             d['enrollments'].append({'id':str(uuid.uuid4()),'u':uid,'c':cid,'version':c.get('version',1),'active':True,'done':[],'attempts':[],'notes':{},'logs':[],'seconds':0,'created':int(time.time()*1000)}); notify(d,next(x for x in d['users'] if x['id']==uid),'New course assigned: '+c.get('title','')); made+=1
                 if not made: raise ValueError('No new enrollments')
@@ -155,11 +161,21 @@ def action_view(request):
                 elif lesson.get('type')=='Quiz':
                     answers=b.get('answers',[]); questions=lesson.get('questions',[])
                     if len(answers)!=len(questions): raise ValueError('Answer all questions')
+                    if c.get('limit') and sum(x.get('l')==lesson['id'] for x in e.get('attempts',[]))>=int(c['limit']): raise ValueError('Attempt limit reached. Contact support.')
+                    for answer,q in zip(answers,questions):
+                        if isinstance(q.get('answer'),list):
+                            if not isinstance(answer,list) or not answer or len(set(answer))!=len(answer) or any(not isinstance(x,int) or x<0 or x>=len(q.get('options',[])) for x in answer): raise ValueError('Select valid answers')
+                        elif not isinstance(answer,int) or answer<0 or answer>=len(q.get('options',[])): raise ValueError('Select a valid answer')
                     canonical=lambda x: sorted(x) if isinstance(x,list) else x
                     score=round(100*sum(canonical(answer)==canonical(q.get('answer')) for answer,q in zip(answers,questions))/max(1,len(questions)))
                     e.setdefault('attempts',[]).append({'l':lesson['id'],'at':int(time.time()*1000),'score':score,'answers':answers})
                     if score>=int(c.get('pass',70)) and lesson['id'] not in e['done']: e['done'].append(lesson['id'])
                 elif lesson['id'] not in e['done']: e['done'].append(lesson['id'])
+                if a=='complete' and c.get('sequence'):
+                    index=c['lessons'].index(lesson)
+                    if any(x['id'] not in e.get('done',[]) for x in c['lessons'][:index]): raise ValueError('Complete earlier lessons first')
+                if a=='complete': e['updated']=int(time.time()*1000)
+                else: e['updated']=int(time.time()*1000)
                 if c.get('lessons') and all(x['id'] in e.get('done',[]) for x in c.get('lessons',[])):
                     if not e.get('completed'): e['completed']=int(time.time()*1000)
                     if any(x.get('type')=='Quiz' for x in c.get('lessons',[])) and not any(x.get('e')==e['id'] for x in d['certs']):
