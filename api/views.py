@@ -39,6 +39,8 @@ def safe_view(data,u):
         e['completed']=bool(c and c.get('lessons') and all(x.get('id') in e.get('done',[]) for x in c['lessons']))
     visible={e.get('c') for e in out['enrollments']}
     out['courses']=[c for c in out['courses'] if staff or c.get('id') in visible]
+    if not staff:
+        out['paths']=[{**p,'courses':[cid for cid in p.get('courses',[]) if cid in visible]} for p in out.get('paths',[]) if any(cid in visible for cid in p.get('courses',[]))]
     if not edit:
         for c in out['courses']:
             enrollment=next((e for e in out['enrollments'] if e.get('c')==c.get('id') and e.get('version',1)==c.get('version',1) and e.get('allowed') and e.get('u')==u['id']),None)
@@ -52,6 +54,7 @@ def safe_view(data,u):
                 module['lessons']=[next((x for x in c['lessons'] if x.get('id')==lesson.get('id')),lesson) for lesson in module.get('lessons',[])]
     out['bank']=data.get('bank',[]) if edit else []
     out['certs']=[c for c in data.get('certs',[]) if manage or reports or c.get('u')==u['id']]
+    out['tickets']=[t for t in data.get('tickets',[]) if staff or t.get('u')==u['id']]
     out['alerts']=[a for a in data.get('alerts',[]) if a.get('u')==u['id']][-100:][::-1]
     out['audit']=data.get('audit',[]) if reports else []
     out['security']={'mfaEnabled':bool(u.get('mfaSecret')),'mfaPending':bool(u.get('mfaPending')),'setupSecret':u.get('mfaPending','')}
@@ -132,10 +135,14 @@ def action_view(request):
                 c=b.get('course',b); c={**c,'id':c.get('id') or str(uuid.uuid4()),'version':int(c.get('version',1))}
                 c['modules']=c.get('modules',[]); c['lessons']=c.get('lessons') or [l for m in c['modules'] for l in m.get('lessons',[])]
                 if not str(c.get('title','')).strip() or not c['modules'] or len(c['modules'])>100 or len(c['lessons'])>1000: raise ValueError('Add course modules and lessons')
+                seen_lesson_ids=set()
+                for lesson in c['lessons']:
+                    lesson['id']=str(lesson.get('id') or uuid.uuid4())
+                    if lesson['id'] in seen_lesson_ids: raise ValueError('Duplicate lesson IDs')
+                    seen_lesson_ids.add(lesson['id'])
                 if not 1<=int(c.get('pass',0))<=100 or int(c.get('limit',-1))<0 or int(c.get('renew',-1))<0: raise ValueError('Check course details and lessons')
                 for module in c['modules']:
                     if not str(module.get('title','')).strip() or not module.get('lessons'): raise ValueError('Every module needs a title and lesson')
-                if len({x.get('id') for x in c['lessons']})!=len(c['lessons']): raise ValueError('Duplicate lesson IDs')
                 asset_names={x.file.name.rsplit('/',1)[-1] for x in UploadedAsset.objects.all()}
                 if c.get('cover') and c['cover'] not in asset_names: raise ValueError('Upload the course cover before saving')
                 for lesson in c['lessons']:

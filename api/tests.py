@@ -25,6 +25,24 @@ class AtlasApiTests(TestCase):
         self.assertNotIn('password',r.json()['users'][0])
         self.assertEqual(r.json()['users'][0]['id'],self.student['id'])
         self.assertEqual(self.client.get('/state').status_code,200)
+    def test_student_state_hides_other_tickets_and_unassigned_paths(self):
+        data=Workspace.objects.get(pk='default').payload
+        data['tickets']=[{'id':'ticket-other','u':'other-student','subject':'Private support issue','messages':[]}]
+        data['paths']=[{'id':'path-private','title':'Private path','courses':[self.course['id']]}]
+        Workspace.objects.filter(pk='default').update(payload=data)
+        self.client.post('/login',data=json.dumps({'email':self.student['email'],'password':'StudentTest!23'}),content_type='application/json')
+        state=self.client.get('/state').json()
+        self.assertEqual(state['tickets'],[])
+        self.assertEqual(state['paths'],[])
+
+    def test_new_course_assigns_ids_to_lessons(self):
+        self.client.post('/login',data=json.dumps({'email':self.owner['email'],'password':'OwnerTesting!23'}),content_type='application/json')
+        course={'title':'New course','description':'Check','published':True,'pass':80,'limit':0,'renew':0,'modules':[{'title':'Module','lessons':[{'title':'Lesson','type':'Reading','text':'Content'}]}]}
+        response=self.client.post('/action',data=json.dumps({'action':'course',**course}),content_type='application/json')
+        self.assertEqual(response.status_code,200,response.content)
+        lessons=response.json()['courses'][-1]['lessons']
+        self.assertEqual(len(lessons),1)
+        self.assertTrue(lessons[0]['id'])
     def test_student_cannot_toggle_users_and_owner_can_enroll(self):
         self.client.post('/login',data=json.dumps({'email':self.student['email'],'password':'StudentTest!23'}),content_type='application/json')
         denied=self.client.post('/action',data=json.dumps({'action':'toggle','id':self.student['id']}),content_type='application/json',HTTP_X_ATLAS='1')
