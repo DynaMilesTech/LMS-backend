@@ -4,6 +4,7 @@ from django.core.mail import EmailMessage
 from django.core.management.base import BaseCommand
 from django.db import transaction
 from api.models import Workspace
+from api.onboarding import cipher
 
 class Command(BaseCommand):
     help='Send due Atlas mail queue items; run once per minute.'
@@ -16,7 +17,8 @@ class Command(BaseCommand):
             for item in due:
                 item['attempts']=item.get('attempts',0)+1
                 try:
-                    message=EmailMessage(item.get('subject','Atlas learning update'),item.get('text',''),settings.DEFAULT_FROM_EMAIL,[item['to']])
+                    text=cipher().decrypt(item['encryptedText'].encode(), ttl=86400).decode() if item.get('encryptedText') else item.get('text','')
+                    message=EmailMessage(item.get('subject','Atlas learning update'),text,settings.DEFAULT_FROM_EMAIL,[item['to']])
                     if item.get('attachment'): message.attach('report.csv',item['attachment'],'text/csv')
                     message.send(fail_silently=False); sent+=1
                 except Exception as exc:
@@ -25,6 +27,8 @@ class Command(BaseCommand):
                         data.setdefault('audit',[]).append({'name':'System','at':now,'action':'Email permanently failed','detail':item.get('to','')})
                     else:
                         item['next']=now+min(3600,60*2**item['attempts'])*1000; failed.append(item)
-            data['mailQueue']=queue[len(due):]+failed
+            due_ids={item['id'] for item in due}
+            data['mailQueue']=[item for item in queue if item['id'] not in due_ids]+failed
             if due: w.payload=data; w.save(update_fields=['payload','updated_at'])
         if sent: self.stdout.write(f'Sent {sent} Atlas email(s).')
+
