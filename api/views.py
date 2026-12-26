@@ -47,7 +47,7 @@ def get_user(data, request, allow_pending=False):
     return next((x for x in data.get('users',[]) if x.get('id')==ident and x.get('active') and (allow_pending or not pending(x))),None)
 def safe_view(data,u):
     data=copy.deepcopy(data); normalize_legacy_lesson_ids(data)
-    public_user=lambda x: {k:v for k,v in x.items() if k not in ('password','mfaSecret','mfaPending')}
+    public_user=lambda x: {**{k:v for k,v in x.items() if k not in ('password','mfaSecret','mfaPending','mfaRecoveryHashes','resetTokenHash','resetTokenExpires')},'mfaEnabled':bool(x.get('mfaSecret')),'mfaPending':bool(x.get('mfaPending')),'recoveryCodesLeft':len(x.get('mfaRecoveryHashes',[]))}
     brand=data.get('settings',{}).get('brand','Atlas')
     if pending(u):
         return {'me':u['id'],'users':[public_user(u)],'onboarding':pending(u),'security':security(u,brand),'settings':{'brand':brand}}
@@ -57,7 +57,7 @@ def safe_view(data,u):
     out['rules']=out['rules'] if can(u,'Communications') else []
     out['jobs']=[j for j in out['jobs'] if reports and j.get('u')==u['id']]
     for j in out['jobs']: j.pop('snapshot',None)
-    out['users']=[{k:v for k,v in x.items() if k not in ('password','mfaSecret','mfaPending')} for x in data.get('users',[]) if manage or reports or can(u,'Support') or u.get('role')=='owner' or x['id']==u['id']]
+    out['users']=[{**{k:v for k,v in x.items() if k not in ('password','mfaSecret','mfaPending','mfaRecoveryHashes','resetTokenHash','resetTokenExpires')},'mfaEnabled':bool(x.get('mfaSecret')),'mfaPending':bool(x.get('mfaPending')),'recoveryCodesLeft':len(x.get('mfaRecoveryHashes',[]))} for x in data.get('users',[]) if manage or reports or can(u,'Support') or u.get('role')=='owner' or x['id']==u['id']]
     assigned=[e for e in data.get('enrollments',[]) if manage or reports or e.get('u')==u['id']]
     out['courses']=[c for c in data.get('courses',[]) if staff or any(e.get('c')==c.get('id') for e in assigned)]
     out['history']=[c for c in data.get('history',[]) if edit or any(e.get('c')==c.get('id') and e.get('version')==c.get('version') for e in assigned)]
@@ -90,6 +90,7 @@ def safe_view(data,u):
     out['alerts']=[a for a in data.get('alerts',[]) if a.get('u')==u['id']][-100:][::-1]
     out['audit']=data.get('audit',[]) if reports else []
     out['security']=security(u,brand)
+    out['mailQueue']=[{k:m.get(k) for k in ('id','to','subject','attempts','next','lastError')} for m in data.get('mailQueue',[])][-100:][::-1] if can(u,'Communications') else []
     out['mail']=bool(settings.EMAIL_HOST)
     return out
 @require_GET
@@ -117,7 +118,27 @@ def login_view(request):
     if not ok: return failed('Invalid credentials or disabled account')
     if u.get('mfaSecret'):
         import pyotp
-        if not pyotp.TOTP(u['mfaSecret']).verify(str(b.get('otp','')),valid_window=1): return failed('Authenticator code required or invalid')
+        otp=str(b.get('otp','')).strip().upper()
+        if not pyotp.TOTP(u['mfaSecret']).verify(otp,valid_window=1):
+            matched_idx=-1
+            for idx,hashed in enumerate(u.get('mfaRecoveryHashes',[])):
+                try:
+                    rsalt,rdigest=hashed.split(':',1)
+                    rgot=hashlib.scrypt(otp.encode(),salt=rsalt.encode(),n=16384,r=8,p=1,dklen=32).hex()
+                    if hmac.compare_digest(rgot,rdigest):
+                        matched_idx=idx
+                        break
+                except Exception:
+                    pass
+            if matched_idx<0:
+                return failed('Authenticator or recovery code required or invalid')
+            with transaction.atomic():
+                w_lock=Workspace.objects.select_for_update().get(pk='default')
+                u_lock=next((x for x in w_lock.payload.get('users',[]) if x.get('id')==u['id']),None)
+                if u_lock and matched_idx<len(u_lock.get('mfaRecoveryHashes',[])):
+                    u_lock['mfaRecoveryHashes'].pop(matched_idx)
+                    w_lock.save(update_fields=['payload'])
+                    u=u_lock
     cache.delete(throttle)
     request.session.cycle_key(); request.session['atlas_user']=u['id']; request.session.set_expiry(43200); return JsonResponse(safe_view(w.payload,u))
 @csrf_exempt
@@ -148,18 +169,69 @@ def action_view(request):
         if gate and a not in ({'mfa_start','mfa_enable'} if gate=='authenticator' else {'password'}):
             return err('First-time setup is required',403)
         try:
-            if a in ('student','admin','import','create_enroll'):
+            if a in ('student','admin','import','create_enroll','bulk_enroll'):
                 if a=='admin' and u.get('role')!='owner': raise ValueError('Access denied')
                 if not can(u,'Students'): raise ValueError('Access denied')
-                if a=='create_enroll':
+                if a in ('create_enroll','bulk_enroll'):
                     c=next((x for x in d['courses'] if x['id']==b.get('courseId') and x.get('published')),None)
                     if not c: raise ValueError('Select a published course')
-                rows=list(csv.DictReader(io.StringIO(str(b['csv']).lstrip('\ufeff')))) if a=='import' else [b]
+                if a=='bulk_enroll':
+                    if b.get('xlsx'):
+                        import openpyxl
+                        raw=base64.b64decode(str(b['xlsx']))
+                        wb=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+                        sheet=wb.active
+                        values=list(sheet.iter_rows(values_only=True))
+                        wb.close()
+                        if len(values)<2: raise ValueError('Excel sheet needs a header row and at least one student row')
+                        headers=[str(h or '').strip().lower() for h in values[0]]
+                        rows=[{headers[i]:('' if cell is None else str(cell).strip()) for i,cell in enumerate(r) if i<len(headers) and headers[i]} for r in values[1:] if any(cell is not None and str(cell).strip() for cell in r)]
+                    else:
+                        rows=list(csv.DictReader(io.StringIO(str(b.get('csv','')).lstrip('\ufeff'))))
+                else:
+                    rows=list(csv.DictReader(io.StringIO(str(b['csv']).lstrip('\ufeff')))) if a=='import' else [b]
                 if not rows or len(rows)>200: raise ValueError('Use 1–200 rows')
+                if a=='bulk_enroll':
+                    created=0; existing_enrolled=0; already_enrolled=0; errors=[]
+                    for idx,row in enumerate(rows,start=2):
+                        row={(str(k or '').strip().lower()):v for k,v in row.items()}
+                        email=str(row.get('email','')).strip().lower(); password=str(row.get('password','')); name=str(row.get('name','')).strip()
+                        try:
+                            validate_email(email)
+                        except ValidationError:
+                            errors.append({'row':idx,'email':email,'reason':'Invalid email address'}); continue
+                        existing=next((x for x in d['users'] if x['email']==email),None)
+                        if existing:
+                            if existing.get('role')!='student' or not existing.get('active'):
+                                errors.append({'row':idx,'email':email,'reason':'Not an active student account'}); continue
+                            student=existing
+                            is_new=False
+                        else:
+                            if not name:
+                                errors.append({'row':idx,'email':email,'reason':'Missing name'}); continue
+                            if not 10<=len(password)<=200:
+                                errors.append({'row':idx,'email':email,'reason':'Password must be 10–200 characters'}); continue
+                            salt=secrets.token_hex(16); digest=hashlib.scrypt(password.encode(),salt=salt.encode(),n=16384,r=8,p=1,dklen=32).hex()
+                            student={'id':str(uuid.uuid4()),'name':name,'email':email,'password':salt+':'+digest,'role':'student','group':str(row.get('group','') or ''),'active':True,'permissions':[],'last':0,'mustChangePassword':True}
+                            d['users'].append(student)
+                            queue_credentials(d,student,password)
+                            notify(d,student,'Welcome to '+d.get('settings',{}).get('brand','Atlas')+'. Your account is ready.')
+                            created+=1
+                            is_new=True
+                        if not any(e.get('u')==student['id'] and e.get('c')==c['id'] for e in d['enrollments']):
+                            d['enrollments'].append({'id':str(uuid.uuid4()),'u':student['id'],'c':c['id'],'version':c.get('version',1),'active':True,'start':str(b.get('start','') or ''),'due':str(b.get('due','') or ''),'expiry':str(b.get('expiry','') or ''),'done':[],'attempts':[],'notes':{},'logs':[],'seconds':0,'created':int(time.time()*1000)})
+                            notify(d,student,'New course assigned: '+c.get('title',''))
+                            if not is_new: existing_enrolled+=1
+                        else:
+                            already_enrolled+=1
+                    w.payload=d; w.save(update_fields=['payload'])
+                    out=safe_view(d,u); out['bulkResult']={'created':created,'existingEnrolled':existing_enrolled,'alreadyEnrolled':already_enrolled,'errors':errors}
+                    return JsonResponse(out)
                 for row in rows:
+                    row={(str(k or '').strip().lower()):v for k,v in row.items()}
                     email=str(row.get('email','')).strip().lower(); password=str(row.get('password','')); name=str(row.get('name','')).strip()
                     try: validate_email(email)
-                    except ValidationError: raise ValueError('Enter a valid email address')
+                    except ValidationError: raise ValueError('Enter a valid email address: '+email)
                     old=next((x for x in d['users'] if x['id']==row.get('id')),None)
                     if not name or not email or any(x['email']==email and x is not old for x in d['users']): raise ValueError('Check name and unique email')
                     if old:
@@ -170,14 +242,14 @@ def action_view(request):
                             if not 10<=len(password)<=200: raise ValueError('Use 10–200 characters')
                             salt=secrets.token_hex(16); old['password']=salt+':'+hashlib.scrypt(password.encode(),salt=salt.encode(),n=16384,r=8,p=1,dklen=32).hex()
                             revoke_sessions(old['id'],request.session.session_key)
-                            if old.get('role')=='student':
+                            if old.get('role') in ('student','admin'):
                                 old['mustChangePassword']=True
                                 queue_credentials(d,old,password)
                         if a=='admin': old['permissions']=[p for p in row.get('permissions',[]) if p in ('Students','Courses','Reports','Support','Communications')]
                         continue
                     if not 10<=len(password)<=200: raise ValueError('Use 10–200 characters')
                     salt=secrets.token_hex(16); digest=hashlib.scrypt(password.encode(),salt=salt.encode(),n=16384,r=8,p=1,dklen=32).hex()
-                    d['users'].append({'id':str(uuid.uuid4()),'name':name,'email':email,'password':salt+':'+digest,'role':'admin' if a=='admin' else 'student','group':row.get('group',''),'active':True,'permissions':[p for p in row.get('permissions',[]) if p in RIGHTS] if a=='admin' else [],'last':0,'mustChangePassword':a!='admin'})
+                    d['users'].append({'id':str(uuid.uuid4()),'name':name,'email':email,'password':salt+':'+digest,'role':'admin' if a=='admin' else 'student','group':row.get('group',''),'active':True,'permissions':[p for p in row.get('permissions',[]) if p in RIGHTS] if a=='admin' else [],'last':0,'mustChangePassword':True})
                     if a!='admin':
                         student=d['users'][-1]
                         queue_credentials(d,student,password)
@@ -345,25 +417,52 @@ def action_view(request):
                 salt=secrets.token_hex(16); x['password']=salt+':'+hashlib.scrypt(new.encode(),salt=salt.encode(),n=16384,r=8,p=1,dklen=32).hex()
                 x.pop('mustChangePassword',None); cancel_credentials(d,x['id'])
                 revoke_sessions(u['id'],request.session.session_key)
-            elif a in ('mfa_start','mfa_enable','mfa_disable'):
-                if u.get('role')=='student': raise ValueError('MFA is available for administrators only')
-                import pyotp
-                if a=='mfa_start':
-                    if u.get('mfaSecret'): raise ValueError('Authenticator is already configured')
-                    if not u.get('mfaPending'): u['mfaPending']=pyotp.random_base32()
-                elif a=='mfa_enable':
-                    if u.get('mfaSecret'): raise ValueError('Authenticator is already configured')
-                    secret=u.get('mfaPending')
-                    key='atlas-setup:'+u['id']
-                    if cache.get(key,0)>=10: raise ValueError('Too many attempts; try again in five minutes')
-                    if not secret or not pyotp.TOTP(secret).verify(str(b.get('code','')),valid_window=1):
-                        if not cache.add(key,1,300): cache.incr(key)
-                        raise ValueError('Invalid authenticator code')
-                    cache.delete(key)
-                    u['mfaSecret']=secret; u.pop('mfaPending',None); d.pop('mfaSetupUri',None)
-                    revoke_sessions(u['id'],request.session.session_key)
+            elif a in ('mfa_start','mfa_enable','mfa_disable','reset_mfa','mfa_recovery'):
+                if a=='mfa_recovery':
+                    if u.get('role')=='student' or not u.get('mfaSecret'): raise ValueError('Enable authenticator MFA first')
+                    codes=[secrets.token_hex(2).upper()+'-'+secrets.token_hex(2).upper() for _ in range(8)]
+                    hashed_codes=[]
+                    for code_val in codes:
+                        csalt=secrets.token_hex(16)
+                        hashed_codes.append(csalt+':'+hashlib.scrypt(code_val.encode(),salt=csalt.encode(),n=16384,r=8,p=1,dklen=32).hex())
+                    u['mfaRecoveryHashes']=hashed_codes
+                    w.payload=d; w.save(update_fields=['payload'])
+                    out=safe_view(d,u); out['recoveryCodes']=codes
+                    return JsonResponse(out)
+                if a=='reset_mfa':
+                    if u.get('role')!='owner': raise ValueError('Access denied')
+                    target=next((x for x in d['users'] if x['id']==ident and x.get('role')=='admin'),None)
+                    if not target: raise ValueError('Administrator not found')
+                    target.pop('mfaSecret',None); target.pop('mfaPending',None); target.pop('mfaRecoveryHashes',None)
+                    revoke_sessions(target['id'])
+                    notify(d,target,'Your authenticator MFA was reset by the owner. Please set it up again on your next sign-in.')
+                elif u.get('role')=='student': raise ValueError('MFA is available for administrators only')
                 else:
-                    raise ValueError('Authenticator protection is mandatory for administrators')
+                    import pyotp
+                    if a=='mfa_start':
+                        if u.get('mfaSecret'): raise ValueError('Authenticator is already configured')
+                        if not u.get('mfaPending'): u['mfaPending']=pyotp.random_base32()
+                    elif a=='mfa_enable':
+                        if u.get('mfaSecret'): raise ValueError('Authenticator is already configured')
+                        secret=u.get('mfaPending')
+                        key='atlas-setup:'+u['id']
+                        if cache.get(key,0)>=10: raise ValueError('Too many attempts; try again in five minutes')
+                        if not secret or not pyotp.TOTP(secret).verify(str(b.get('code','')).strip(),valid_window=1):
+                            if not cache.add(key,1,300): cache.incr(key)
+                            raise ValueError('Invalid authenticator code')
+                        cache.delete(key)
+                        codes=[secrets.token_hex(2).upper()+'-'+secrets.token_hex(2).upper() for _ in range(8)]
+                        hashed_codes=[]
+                        for code_val in codes:
+                            csalt=secrets.token_hex(16)
+                            hashed_codes.append(csalt+':'+hashlib.scrypt(code_val.encode(),salt=csalt.encode(),n=16384,r=8,p=1,dklen=32).hex())
+                        u['mfaSecret']=secret; u['mfaRecoveryHashes']=hashed_codes; u.pop('mfaPending',None); d.pop('mfaSetupUri',None)
+                        revoke_sessions(u['id'],request.session.session_key)
+                        w.payload=d; w.save(update_fields=['payload'])
+                        out=safe_view(d,u); out['recoveryCodes']=codes
+                        return JsonResponse(out)
+                    else:
+                        raise ValueError('Authenticator protection is mandatory for administrators')
             elif a=='event':
                 if not can(u,'Communications'): raise ValueError('Access denied')
                 try:
@@ -376,6 +475,38 @@ def action_view(request):
                 if not str(b.get('text','')).strip() or len(b['text'])>10000: raise ValueError('Check announcement text')
                 for x in d['users']:
                     if x.get('role')=='student' and (not b.get('group') or x.get('group')==b['group']): d['alerts'].append({'id':str(uuid.uuid4()),'u':x['id'],'text':b['text'],'read':False,'at':int(time.time()*1000)})
+            elif a=='mail_retry':
+                if not can(u,'Communications'): raise ValueError('Access denied')
+                now=int(time.time()*1000)
+                count=0
+                for m in d.get('mailQueue',[]):
+                    if ident=='all' or m.get('id')==ident:
+                        m['attempts']=0; m['next']=now; m.pop('lastError',None); count+=1
+                if not count: raise ValueError('No queued email matched')
+            elif a=='bulk_cert_approve':
+                if not can(u,'Students'): raise ValueError('Access denied')
+                ids=set(b.get('ids') or [])
+                approved=int(time.time()*1000); count=0
+                for cert in d.get('certs',[]):
+                    if cert.get('status') in ('requested','eligible') and (not ids or cert.get('id') in ids):
+                        cert.update(status='approved',approvedAt=approved,expires=approved+int(cert.get('validityDays',0))*86400000 if cert.get('validityDays') else 0)
+                        student=next((x for x in d['users'] if x['id']==cert.get('u')),None)
+                        notify(d,student,'Certificate approved: '+cert.get('title',''))
+                        count+=1
+                if not count: raise ValueError('No pending certificates to approve')
+            elif a=='bulk_students':
+                if not can(u,'Students'): raise ValueError('Access denied')
+                mode=b.get('mode'); ids=set(b.get('ids') or [])
+                if mode not in ('deactivate','activate','group'): raise ValueError('Invalid bulk action')
+                if not ids: raise ValueError('Select at least one student')
+                for x in d['users']:
+                    if x.get('role')=='student' and x.get('id') in ids:
+                        if mode=='deactivate':
+                            x['active']=False; revoke_sessions(x['id']); cancel_credentials(d,x['id'])
+                        elif mode=='activate':
+                            x['active']=True
+                        elif mode=='group':
+                            x['group']=str(b.get('group','') or '').strip()
             elif a=='read':
                 for x in d['alerts']:
                     if x.get('u')==u['id']: x['read']=True
@@ -550,4 +681,72 @@ def scheduled_view(request,ident):
     if not u: return err('Please sign in again',401)
     if not can(u,'Reports') or not job or job.get('u')!=u['id'] or not job.get('snapshot'): return err('Report not found',404)
     response=HttpResponse(job['snapshot'],content_type='text/csv'); response['Content-Disposition']='attachment; filename="scheduled.csv"'; return response
+
+@csrf_exempt
+@require_POST
+@never_cache
+def password_reset_request(request):
+    if request.headers.get('X-Atlas')!='1': return err('Forbidden',403)
+    try: b=json.loads(request.body)
+    except Exception: return err('Invalid JSON')
+    email=str(b.get('email','')).strip().lower()
+    throttle='atlas-reset:'+hashlib.sha256((email+'|'+request.META.get('REMOTE_ADDR','')).encode()).hexdigest()
+    if cache.get(throttle,0)>=5: return err('Too many reset requests. Try again later.',429)
+    if cache.add(throttle,1,900) is False:
+        try: cache.incr(throttle)
+        except ValueError: cache.set(throttle,1,900)
+    generic={'ok':True,'message':'If an active account matches that email, a password reset link has been sent.'}
+    try: validate_email(email)
+    except ValidationError: return JsonResponse(generic)
+    with transaction.atomic():
+        try: w=Workspace.objects.select_for_update().get(pk='default')
+        except Workspace.DoesNotExist: return JsonResponse(generic)
+        d=w.payload
+        user=next((x for x in d.get('users',[]) if x.get('email')==email and x.get('active')),None)
+        if not user: return JsonResponse(generic)
+        token=secrets.token_urlsafe(32)
+        user['resetTokenHash']=hashlib.sha256(token.encode()).hexdigest()
+        user['resetTokenExpires']=int(time.time()*1000)+1800*1000
+        origin=(os.environ.get('FRONTEND_URL') or request.headers.get('Origin') or '').rstrip('/')
+        link=f'{origin}/reset-password?token={token}' if origin else f'/reset-password?token={token}'
+        brand=d.get('settings',{}).get('brand','Atlas')
+        if settings.EMAIL_HOST:
+            d.setdefault('mailQueue',[]).append({
+                'id':str(uuid.uuid4()),'to':user['email'],
+                'subject':brand+' password reset',
+                'text':f"Hello {user.get('name','')},\n\nUse this single-use link to reset your {brand} password (expires in 30 minutes):\n{link}\n\nIf you did not request this, you can ignore this email.",
+                'attempts':0,'next':int(time.time()*1000),
+            })
+        d.setdefault('audit',[]).append({'at':int(time.time()*1000),'u':'system','action':'password_reset_requested','target':user['id']})
+        w.payload=d; w.save(update_fields=['payload'])
+    return JsonResponse(generic)
+
+@csrf_exempt
+@require_POST
+@never_cache
+def password_reset_confirm(request):
+    if request.headers.get('X-Atlas')!='1': return err('Forbidden',403)
+    try: b=json.loads(request.body)
+    except Exception: return err('Invalid JSON')
+    token=str(b.get('token','')).strip()
+    new=str(b.get('password',''))
+    if not token: return err('Reset token is required')
+    if not 10<=len(new)<=200: return err('Use 10–200 characters')
+    token_hash=hashlib.sha256(token.encode()).hexdigest()
+    now=int(time.time()*1000)
+    with transaction.atomic():
+        try: w=Workspace.objects.select_for_update().get(pk='default')
+        except Workspace.DoesNotExist: return err('Workspace is not initialized',503)
+        d=w.payload
+        user=next((x for x in d.get('users',[]) if x.get('active') and x.get('resetTokenHash') and hmac.compare_digest(x['resetTokenHash'],token_hash)),None)
+        if not user or int(user.get('resetTokenExpires',0))<now:
+            return err('Reset link is invalid or has expired',400)
+        salt=secrets.token_hex(16)
+        user['password']=salt+':'+hashlib.scrypt(new.encode(),salt=salt.encode(),n=16384,r=8,p=1,dklen=32).hex()
+        user.pop('resetTokenHash',None); user.pop('resetTokenExpires',None); user.pop('mustChangePassword',None)
+        cancel_credentials(d,user['id'])
+        revoke_sessions(user['id'])
+        d.setdefault('audit',[]).append({'at':now,'u':user['id'],'action':'password_reset_completed','target':user['id']})
+        w.payload=d; w.save(update_fields=['payload'])
+    return JsonResponse({'ok':True,'message':'Password updated. Please sign in with your new password.'})
 

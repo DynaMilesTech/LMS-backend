@@ -7,6 +7,8 @@ urlpatterns = [
     path('health/', views.health),
     path('login', views.login_view),
     path('logout', views.logout_view),
+    path('password-reset/request', views.password_reset_request),
+    path('password-reset/confirm', views.password_reset_confirm),
     path('state', views.state_view_api),
     path('action', views.action_view),
     path('upload', views.upload_view),
